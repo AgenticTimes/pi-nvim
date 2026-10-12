@@ -70,8 +70,9 @@ function M.close_backdrop()
 end
 
 --- Hide NvimTree while agent UI is up (optional; backdrop covers the rest).
+--- Idempotent: slots.show and ui.open both call this; a second call must not
+--- clear tree_was_open after the first already closed the tree.
 function M.conceal_explorer()
-  tree_was_open = false
   pcall(function()
     local api = require("nvim-tree.api")
     if api.tree.is_visible() then
