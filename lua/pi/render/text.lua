@@ -36,10 +36,18 @@ function M.wrap_line(text, width, indent)
   local ind = indent or ""
   while M.disp_w(rest) > width do
     local nchars = vim.fn.strchars(rest)
-    local fit = nchars
-    while fit > 1 and M.disp_w(vim.fn.strcharpart(rest, 0, fit)) > width do
-      fit = fit - 1
+    -- 二分找最大 fit：disp_w 前缀宽度随长度单调不减，无需线性递减
+    -- （clip 后的参数行可达 2000 字符，线性扫是 O(n²) 会把回放卡死）。
+    local lo, hi = 1, nchars
+    while lo < hi do
+      local mid = math.floor((lo + hi + 1) / 2)
+      if M.disp_w(vim.fn.strcharpart(rest, 0, mid)) <= width then
+        lo = mid
+      else
+        hi = mid - 1
+      end
     end
+    local fit = lo
     -- Last whitespace char index in [0, fit) (0-based).
     local break_at = fit
     local sp = fit
@@ -56,6 +64,12 @@ function M.wrap_line(text, width, indent)
       break_at = math.max(1, fit)
     end
     local piece = vim.fn.strcharpart(rest, 0, break_at):gsub("%s+$", "")
+    -- 断点只切到空白（piece 裁剪后为空）时 cut 会被缩进补回，净进度为 0
+    -- 造成死循环（长段无空白文本，如中文 JSON）；此时硬切 fit 保证前进。
+    if piece == "" then
+      break_at = math.max(1, fit)
+      piece = vim.fn.strcharpart(rest, 0, break_at)
+    end
     out[#out + 1] = piece
     rest = vim.fn.strcharpart(rest, break_at):gsub("^%s+", "")
     if rest == "" then

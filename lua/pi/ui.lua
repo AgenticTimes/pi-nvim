@@ -70,8 +70,8 @@ function M.close_backdrop()
 end
 
 --- Hide NvimTree while agent UI is up (optional; backdrop covers the rest).
---- Idempotent: slots.show and ui.open both call this; a second call must not
---- clear tree_was_open after the first already closed the tree.
+-- Idempotent: repeated calls (ui.open + slots.show) must not clobber
+-- tree_was_open, or restore_explorer would never reopen the tree.
 function M.conceal_explorer()
   pcall(function()
     local api = require("nvim-tree.api")
@@ -754,6 +754,18 @@ local function ensure_yank_watch()
   })
 end
 
+--- 光标落到输入内容末尾（多行 yank 预填后应停在全部内容尾部）
+local function focus_input_end(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  local b = vim.api.nvim_win_get_buf(win)
+  local n = vim.api.nvim_buf_line_count(b)
+  local last = vim.api.nvim_buf_get_lines(b, n - 1, n, false)[1] or ""
+  -- 字节列停在最后一个字符之后，startinsert! 便在此续写
+  pcall(vim.api.nvim_win_set_cursor, win, { n, #last })
+end
+
 --- Prefill ask buffer with last in-session yank (`,y` / `vy`); consume once
 local function inject_yank()
   ensure_yank_watch()
@@ -789,12 +801,16 @@ function M.open_input(opts)
   -- ensure keymaps rebound (long-lived pi://input keeps old <CR>=submit otherwise)
   M.input_buf()
   -- inject at most once (pending yank is consumed); empty → wipe stale draft
+  local injected = false
   if not opts.no_yank then
-    inject_yank()
+    injected = inject_yank()
   end
   if M.is_input_open() then
     configure_ask_win(wins.input)
     vim.api.nvim_set_current_win(wins.input)
+    if injected then
+      focus_input_end(wins.input)
+    end
     vim.cmd("startinsert!")
     return
   end
@@ -812,6 +828,9 @@ function M.open_input(opts)
     zindex = 60,
   })
   configure_ask_win(wins.input)
+  if injected then
+    focus_input_end(wins.input)
+  end
   vim.cmd("startinsert!")
 end
 

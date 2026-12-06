@@ -1,5 +1,5 @@
 local M = {}
 function M.name()
-  return "beta-from-pi"
+  return "alpha"
 end
 return M

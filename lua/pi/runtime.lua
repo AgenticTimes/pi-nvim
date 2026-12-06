@@ -105,6 +105,31 @@ local function hydrate_from_path(path, opts)
   return true
 end
 
+local log = require("pi.log")
+
+local function trunc(s, n)
+  s = tostring(s)
+  if #s > n then
+    return s:sub(1, n) .. "…"
+  end
+  return s
+end
+
+--- Method-shaped fallback for an extension_ui_request we cannot answer.
+local function fallback_value(method, message)
+  message = tostring(message):gsub("[\r\n]+", " ")
+  if #message > 300 then
+    message = message:sub(1, 300)
+  end
+  if method == "confirm" then
+    return { confirmed = false }
+  end
+  if method == "select" then
+    return { cancelled = true }
+  end
+  return { value = "error:pi.nvim: " .. message }
+end
+
 local function on_event(ev)
   -- Cover pi race: abort before Agent.activeRun exists returns success, then
   -- the turn still starts. Re-abort immediately if activity resumes in the
@@ -132,21 +157,57 @@ local function on_event(ev)
     return
   end
 
-  require("pi.session").on_event(ev)
-  require("pi.events").fire(ev)
+  pcall(function()
+    require("pi.session").on_event(ev)
+  end)
+  pcall(function()
+    require("pi.events").fire(ev)
+  end)
   pcall(function()
     require("pi.ui").on_event(ev)
   end)
 
   if ev.type == "extension_ui_request" then
-    if require("pi.approve").handle(ev) then
+    log.write("extension_ui_request id=%s method=%s title=%s placeholder=%s",
+      ev.id, ev.method, ev.title, trunc(ev.placeholder, 200))
+    local ok, handled = pcall(function()
+      if require("pi.approve").handle(ev) then
+        return "approve"
+      end
+      return require("pi.host_tools").handle_ui_request(ev)
+    end)
+    if ok then
+      if handled == "approve" then
+        -- approve already answered the request (sync or scheduled); never double-send
+        log.write("respond id=%s by=approve", ev.id)
+        return
+      end
+      if not handled then
+        local fields = fallback_value(ev.method, "unhandled request")
+        handled = { type = "extension_ui_response", id = ev.id }
+        for k, v in pairs(fields) do
+          handled[k] = v
+        end
+      end
+    else
+      log.write("extension_ui_request FAILED id=%s: %s", ev.id, handled)
+      local fields = fallback_value(ev.method, tostring(handled))
+      handled = { type = "extension_ui_response", id = ev.id }
+      for k, v in pairs(fields) do
+        handled[k] = v
+      end
+    end
+    local sok, serr = pcall(function()
+      M.rpc_client().send(handled)
+      require("pi.review").auto_show()
+    end)
+    if not sok then
+      log.write("respond FAILED id=%s: %s", ev.id, serr)
       return
     end
-    local resp = require("pi.host_tools").handle_ui_request(ev)
-    if resp then
-      M.rpc_client().send(resp)
-      require("pi.review").auto_show()
-    end
+    log.write("respond id=%s value_len=%d", ev.id,
+      #(tostring(handled.value or vim.inspect(handled))))
+    return
   end
 
   if ev.type == "response" and ev.success and (ev.command == "cycle_model" or ev.command == "cycle_thinking_level") then

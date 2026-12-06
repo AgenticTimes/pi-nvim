@@ -477,7 +477,9 @@ local function paint_box(b)
   local hint = fold_hint_for(b)
   for i, line in ipairs(lines) do
     local row = b.start0 + i - 1
-    paint_row(buf, b.ns, row, line, b.style, inner, avail, row == b.start0, i == #lines, hint)
+    -- 每行独立 pcall：事件分发处被 Ctrl-C 中断（死循环/冻结时常见）会以错误形式抛出，
+    -- 吞掉后继续补画其余行，避免留下只有顶框的残缺盒子（鬼上框）。
+    pcall(paint_row, buf, b.ns, row, line, b.style, inner, avail, row == b.start0, i == #lines, hint)
   end
 end
 
@@ -636,36 +638,6 @@ local function open_box(buf, style)
   return { buf = buf, ns = new_ns(), start0 = start0, end0 = start0, style = style }
 end
 
---- Coalesce stream paint_box calls. Re-painting every text_delta clears virt_lines
---- and makes the float shake; ~1 paint / frame is enough while growing.
-local paint_timer ---@type uv.uv_timer_t|nil
-local paint_pending ---@type table|nil
-
-local function flush_paint_box()
-  if paint_timer and not paint_timer:is_closing() then
-    paint_timer:stop()
-    paint_timer:close()
-  end
-  paint_timer = nil
-  local b = paint_pending
-  paint_pending = nil
-  if b and b.buf and vim.api.nvim_buf_is_valid(b.buf) and b.end0 > b.start0 then
-    paint_box(b)
-  end
-end
-
-local function schedule_paint_box(b)
-  paint_pending = b
-  if paint_timer and not paint_timer:is_closing() then
-    paint_timer:stop()
-    paint_timer:close()
-  end
-  paint_timer = vim.uv.new_timer()
-  paint_timer:start(32, 0, vim.schedule_wrap(function()
-    flush_paint_box()
-  end))
-end
-
 --- Extend a streaming box to the current end of the buffer
 local function grow_box(b)
   if not b or not vim.api.nvim_buf_is_valid(b.buf) then
@@ -680,15 +652,34 @@ local function grow_box(b)
   if first_paint then
     push_bubble(b.buf, b)
   end
+  local prev_end0 = b.end0
   b.end0 = end0
   if first_paint then
     -- First chrome (top+bottom virt_lines) must land immediately; deferred
     -- paint leaves a 1-frame hole and the follow dip is visible.
-    flush_paint_box()
     paint_box(b)
     M.follow(b.buf, true)
   else
-    schedule_paint_box(b)
+    -- 增量重绘增长区间：把旧末行的底边框撤掉、给新末行画上。此前整盒
+    -- 重绘被推迟 32ms，窗口期内旧底边框仍压在正在输出的最后一行上 ——
+    -- 那正是肉眼看到的最后一行抖动 / “上一行文字和输出重叠”。逐行清+画
+    -- 不触碰未变化行的 virt_text，不会引入全清带来的整盒晃动。
+    local from = prev_end0 - 1
+    if from < b.start0 then
+      from = b.start0
+    end
+    local buf = b.buf
+    local inner, avail = bubble_inner_width(buf, b.style)
+    local lines = vim.api.nvim_buf_get_lines(buf, from, end0, false)
+    for i, line in ipairs(lines) do
+      local row = from + i - 1
+      pcall(vim.api.nvim_buf_clear_namespace, buf, b.ns, row, row + 1)
+      pcall(paint_row, buf, b.ns, row, line, b.style, inner, avail, row == b.start0, row == end0 - 1, fold_hint_for(b))
+    end
+    -- 撤底边框/合并重排会使行数收缩，锚行被删的 mark 会 clamp 到缓冲区末尾
+    -- 并粘在最后一行上（底部越积越多的鬼边框）。清掉盒范围之外的全部 mark。
+    pcall(vim.api.nvim_buf_clear_namespace, buf, b.ns, 0, b.start0)
+    pcall(vim.api.nvim_buf_clear_namespace, buf, b.ns, b.end0, -1)
   end
 end
 
@@ -2202,6 +2193,18 @@ local function append_text_delta(buf, delta)
       write_before_pad(buf, lines)
     end
 
+    -- 只允许并入当前流式盒子自己的最后一行。工具块（错误行 / 命令行 /
+    -- diff 行）刚画完时，流式 box 句柄已被关掉或其范围落在工具行之前 ——
+    -- 此时并入会把回答文字粘到上一行的工具输出上（用户可见的“重叠”）。
+    local function mergeable_last_line(cl)
+      local entry = is_think and think_box or asst_box
+      if not entry or entry.buf ~= buf or not entry.box then
+        return false
+      end
+      local row = cl - 1
+      return entry.box.start0 <= row and row < entry.box.end0
+    end
+
     local function write_merge(text)
       local cl = last_content_line(buf)
       local last = vim.api.nvim_buf_get_lines(buf, cl - 1, cl, false)[1] or ""
@@ -2230,7 +2233,7 @@ local function append_text_delta(buf, delta)
       local cl = last_content_line(buf)
       local last = vim.api.nvim_buf_get_lines(buf, cl - 1, cl, false)[1] or ""
       if c.text ~= "" then
-        if stream_at_bol or is_structural_line(last) or last == "" then
+        if stream_at_bol or is_structural_line(last) or last == "" or not mergeable_last_line(cl) then
           -- non-table text after a table: realign the table above first
           if is_asst and stream_at_bol and not is_md_table_row(c.text) then
             realign_md_table_at(buf, content_end0(buf), pad)
@@ -2291,6 +2294,9 @@ function M.on_event(buf, ev)
     }
     if name then
       paint_tool_start(buf, id, name, args)
+      -- 工具块画完后 buffer 以工具内容收尾；后续文本必须新起一行，
+      -- 绝不能并入（否则回答文字粘到工具输出上）。
+      stream_at_bol = true
     end
     return
   end
@@ -2307,6 +2313,8 @@ function M.on_event(buf, ev)
     local args = meta.args or ev.args or ev.input or ev.toolArguments
     local err = ev.isError and result_text(ev.result) or nil
     upsert_tool_end(buf, name, args, not ev.isError, err, meta)
+    -- 工具块（含错误行 / diff 行）以 buffer 内容收尾 —— 后续文本新起一行。
+    stream_at_bol = true
     return
   end
 
@@ -2365,7 +2373,6 @@ function M.on_event(buf, ev)
         end
       end
     end
-    flush_paint_box()
     -- Fold successful tools/thinking once per turn (not mid-stream).
     auto_collapse_tools(buf)
     M.note_pending_review(buf)
@@ -2394,7 +2401,6 @@ function M.on_event(buf, ev)
       in_thinking_body = false
       if think_box and think_box.buf == buf and think_box.box then
         grow_box(think_box.box)
-        flush_paint_box()
         attach_thinking_fold(buf, think_box.box)
         -- Keep expanded through the turn; auto_collapse_tools folds on agent_end
         -- (folding here yanked topline by ~height of the thinking body).

@@ -1,18 +1,76 @@
 -- Execute host ops from extension_ui_request payloads
 local session = require("pi.session")
+local log = require("pi.log")
 
 local M = {}
 M.HOST_TITLE = "__nvim_host__"
 
-local function norm(p)
-  return vim.fn.fnamemodify(p, ":p")
+local IS_WIN = vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1
+
+--- True when path is absolute (POSIX root, Windows drive, UNC or ~).
+local function is_abs(p)
+  p = tostring(p)
+  return p:match("^/") ~= nil
+    or p:match("^%a:[/\\]") ~= nil
+    or p:match("^\\\\") ~= nil
+    or p == "~"
+    or p:match("^~[/\\]") ~= nil
 end
 
+--- Base dir for relative paths: the cwd the pi RPC session was spawned with
+--- (what the agent resolves relative paths against), falling back to Neovim's.
+local function base_cwd()
+  local ok, client = pcall(require, "pi.client")
+  if ok and client.cwd then
+    local c = client.cwd()
+    if c and c ~= "" then
+      return c
+    end
+  end
+  return vim.fn.getcwd()
+end
+
+--- Canonical absolute path: forward slashes + lowercase drive letter.
+--- Neovim buffer names on Windows are "C:/Users/...", so compare in that form.
+local function canon(p)
+  p = tostring(p)
+  if p == "~" or p:match("^~[/\\]") then
+    p = vim.fn.fnamemodify(p, ":p")
+  elseif not is_abs(p) then
+    p = base_cwd() .. "/" .. p
+  end
+  if vim.fs and vim.fs.normalize then
+    p = vim.fs.normalize(p)
+  end
+  p = p:gsub("\\", "/"):gsub("^(%a):/", function(d)
+    return d:lower() .. ":/"
+  end)
+  p = p:gsub("/+$", "")
+  if p == "" then
+    p = "/"
+  elseif p:match("^%a:$") then
+    p = p .. "/"
+  end
+  return p
+end
+
+local function same_path(a, b)
+  a, b = canon(a), canon(b)
+  if IS_WIN then
+    return a:lower() == b:lower()
+  end
+  return a == b
+end
+
+M.canon = canon
+M.is_abs = is_abs
+M.same_path = same_path
+
 function M.buffer_for(path)
-  local abs = norm(path)
+  local abs = canon(path)
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     local name = vim.api.nvim_buf_get_name(b)
-    if name ~= "" and norm(name) == abs then
+    if name ~= "" and not name:match("^%a[%w+.-]*://") and same_path(name, abs) then
       return b
     end
   end
@@ -20,22 +78,24 @@ function M.buffer_for(path)
 end
 
 function M.ensure_buf(path)
-  local b = M.buffer_for(path)
+  local abs = canon(path)
+  local b = M.buffer_for(abs)
   if not b then
-    local abs = norm(path)
     vim.cmd("badd " .. vim.fn.fnameescape(abs))
-    b = M.buffer_for(path)
+    b = M.buffer_for(abs)
   end
   if not b then
     return nil
   end
   if not vim.api.nvim_buf_is_loaded(b) then
-    vim.fn.bufload(b)
+    pcall(vim.fn.bufload, b)
   end
-  local abs = norm(path)
-  if vim.api.nvim_buf_line_count(b) == 1 and vim.api.nvim_buf_get_lines(b, 0, 1, false)[1] == "" then
-    if vim.fn.filereadable(abs) == 1 then
-      vim.api.nvim_buf_set_lines(b, 0, -1, false, vim.fn.readfile(abs))
+  -- Fallback: buffer is empty but the file exists on disk → read it directly.
+  local lines = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+  if (#lines == 0 or (#lines == 1 and lines[1] == "")) and vim.fn.filereadable(abs) == 1 then
+    local ok, disk = pcall(vim.fn.readfile, abs)
+    if ok and type(disk) == "table" and #disk > 0 then
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, disk)
     end
   end
   return b
@@ -50,11 +110,16 @@ function M.apply(op)
     if not path then
       return false, "no path"
     end
-    if not tostring(path):match("^/") then
-      path = vim.fn.getcwd() .. "/" .. path
-    end
     local b = M.ensure_buf(path)
     if not b then
+      -- Last resort: read straight from disk when no buffer can be resolved.
+      local abs = canon(path)
+      if vim.fn.filereadable(abs) == 1 then
+        local ok, disk = pcall(vim.fn.readfile, abs)
+        if ok and type(disk) == "table" then
+          return true, table.concat(disk, "\n")
+        end
+      end
       return false, "no buffer"
     end
     local lines = vim.api.nvim_buf_get_lines(b, 0, -1, false)
@@ -65,9 +130,6 @@ function M.apply(op)
     local path = op.path
     if not path then
       return false, "no path"
-    end
-    if not tostring(path):match("^/") then
-      path = vim.fn.getcwd() .. "/" .. path
     end
     local b = M.ensure_buf(path)
     if not b then
@@ -106,9 +168,10 @@ function M.apply(op)
         break
       end
     end
-    local rel = vim.fn.fnamemodify(path, ":.")
+    local abs = canon(path)
+    local rel = vim.fn.fnamemodify(abs, ":.")
     session.record_edit({
-      path = norm(path),
+      path = abs,
       rel = rel,
       before = before,
       buf = b,
@@ -122,9 +185,6 @@ function M.apply(op)
     if not path then
       return false, "no path"
     end
-    if not tostring(path):match("^/") then
-      path = vim.fn.getcwd() .. "/" .. path
-    end
     local b = M.ensure_buf(path)
     if not b then
       return false, "no buffer"
@@ -133,16 +193,13 @@ function M.apply(op)
     local col = tonumber(op.col) or 0
     vim.cmd("buffer " .. b)
     pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, line), math.max(0, col) })
-    return true, "opened " .. vim.fn.fnamemodify(path, ":.")
+    return true, "opened " .. vim.fn.fnamemodify(canon(path), ":.")
   end
 
   if op.op == "goto" then
     local path = op.path
     if not path then
       return false, "no path"
-    end
-    if not tostring(path):match("^/") then
-      path = vim.fn.getcwd() .. "/" .. path
     end
     local b = M.ensure_buf(path)
     if not b then
@@ -164,7 +221,7 @@ function M.apply(op)
       vim.cmd("buffer " .. b)
     end
     pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, line), math.max(0, col) })
-    return true, string.format("goto %s:%d", vim.fn.fnamemodify(path, ":."), line)
+    return true, string.format("goto %s:%d", vim.fn.fnamemodify(canon(path), ":."), line)
   end
 
   return false, "unknown op " .. tostring(op.op)

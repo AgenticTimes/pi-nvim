@@ -7,6 +7,10 @@ local M = {}
 ---@field pending table
 ---@field on_event_cb fun(ev:table)|nil
 ---@field seq integer
+---@field spawn_cwd string|nil
+
+--- cwd the RPC process was spawned with (the agent's session cwd).
+--- Host tools resolve relative paths against this so they agree with the agent.
 
 local function make_client()
   ---@type PiClient
@@ -16,6 +20,7 @@ local function make_client()
     pending = {},
     on_event_cb = nil,
     seq = 0,
+    spawn_cwd = nil,
   }
 
   local function handle_line(line)
@@ -104,7 +109,12 @@ local function make_client()
       C.job_id = nil
       error("pi.client: failed to start job")
     end
+    C.spawn_cwd = opts.cwd
     return C.job_id
+  end
+
+  function C.cwd()
+    return C.spawn_cwd
   end
 
   function C.send(obj)
@@ -138,6 +148,7 @@ local function make_client()
       return result
     end
   end
+
 
   function C.set_on_event(cb)
     C.on_event_cb = cb
@@ -187,6 +198,9 @@ function M.set_on_event(cb)
 end
 function M.stop()
   return default.stop()
+end
+function M.cwd()
+  return default.cwd()
 end
 
 return M

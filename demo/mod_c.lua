@@ -1,5 +1,5 @@
 local M = {}
 function M.enabled()
-  return true -- flipped by pi
+  return false
 end
 return M

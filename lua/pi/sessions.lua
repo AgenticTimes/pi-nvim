@@ -1,16 +1,22 @@
 -- Discover + switch pi sessions on disk (~/.pi/agent/sessions/--cwd--/)
 local M = {}
 
-local function agent_dir()
-  return vim.fn.expand("~/.pi/agent")
+--- Normalize a path for native FS APIs: fnamemodify(":p") on Windows can
+--- emit `C:\` (single backslash after the drive colon); native APIs
+--- (uv.fs_stat, isdirectory, vim.fn.glob) reject such paths until the
+--- slashes are uniform.
+local function normalize(p)
+  p = p:gsub("\\", "/")
+  p = p:gsub("/+$", "")
+  return p
 end
 
 --- Match pi getDefaultSessionDirPath encoding
 function M.session_dir_for(cwd)
-  cwd = vim.fn.fnamemodify(cwd or vim.fn.getcwd(), ":p")
-  cwd = cwd:gsub("/+$", "")
+  cwd = normalize(vim.fn.fnamemodify(cwd or vim.fn.getcwd(), ":p"))
   local safe = cwd:gsub("^[/\\]+", ""):gsub("[/\\:]", "-")
-  return agent_dir() .. "/sessions/--" .. safe .. "--"
+  local dir = normalize(vim.fn.expand("~/.pi/agent")):gsub("/*$", "")
+  return dir .. "/sessions/--" .. safe .. "--"
 end
 
 local function next_capped_line(f, cap)

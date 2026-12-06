@@ -1,5 +1,23 @@
 local M = {}
 
+--- Forward-slash form so comparisons work regardless of Windows separators.
+local function fwd(p)
+  return (tostring(p):gsub("\\", "/"))
+end
+
+local function strip_slash(p)
+  return (fwd(p):gsub("/+$", ""))
+end
+
+local function same_file(a, b)
+  local wa = vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1
+  a, b = fwd(a), fwd(b)
+  if wa then
+    return a:lower() == b:lower()
+  end
+  return a == b
+end
+
 local function selection_text()
   local mode = vim.fn.mode()
   -- Active visual selection (getregion on nvim ≥ 0.10)
@@ -53,7 +71,8 @@ function M.gather()
   local diag_buf = 0
   if path then
     for _, b in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_get_name(b) == path then
+      local name = vim.api.nvim_buf_get_name(b)
+      if name ~= "" and same_file(name, path) then
         diag_buf = b
         break
       end
@@ -133,15 +152,16 @@ function M.preamble()
 end
 
 local function git_repo_root(anchor)
-  -- finddir returns ".git" or ".../.git/"; :p adds a trailing slash, and
-  -- vim.fs.dirname(".../.git/") wrongly yields ".../.git" — strip first.
+  -- finddir returns ".git" or ".../.git/"; :p adds a trailing slash (also a
+  -- backslash on Windows), and vim.fs.dirname(".../.git/") wrongly yields
+  -- ".../.git" — strip trailing separators first.
   local git = vim.fn.finddir(".git", anchor .. ";")
   if git == "" then
     git = vim.fn.findfile(".git", anchor .. ";")
   end
   if git ~= "" then
-    local abs_git = vim.fn.fnamemodify(git, ":p"):gsub("/+$", "")
-    return vim.fn.fnamemodify(abs_git, ":h")
+    local abs_git = strip_slash(vim.fn.fnamemodify(git, ":p"))
+    return fwd(vim.fn.fnamemodify(abs_git, ":h"))
   end
   return nil
 end
@@ -175,14 +195,14 @@ function M.project_root()
     end
   end
   anchor = anchor or vim.fn.getcwd()
-  return git_repo_root(anchor) or vim.fn.fnamemodify(anchor, ":p"):gsub("/+$", "")
+  return git_repo_root(anchor) or strip_slash(vim.fn.fnamemodify(anchor, ":p"))
 end
 
 local function editor_rel_file(root)
-  root = root:gsub("/+$", "")
+  root = strip_slash(root)
   local ok_ui, ui = pcall(require, "pi.ui")
   if ok_ui and ui.editor_path then
-    local abs = ui.editor_path()
+    local abs = fwd(ui.editor_path())
     if abs and vim.startswith(abs, root .. "/") then
       return abs:sub(#root + 2)
     end
@@ -192,7 +212,7 @@ local function editor_rel_file(root)
     if not cfg.relative or cfg.relative == "" then
       local name = vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w))
       if name ~= "" and not name:match("^pi://") then
-        local abs = vim.fn.fnamemodify(name, ":p")
+        local abs = fwd(vim.fn.fnamemodify(name, ":p"))
         if vim.startswith(abs, root .. "/") then
           return abs:sub(#root + 2)
         end
@@ -212,12 +232,17 @@ local function path_depth(p)
 end
 
 local function list_project_files(root)
-  root = vim.fn.fnamemodify(root, ":p"):gsub("/+$", "")
+  root = strip_slash(vim.fn.fnamemodify(root, ":p"))
   local files = {}
   local git_dir = root .. "/.git"
   if vim.fn.isdirectory(git_dir) == 1 or vim.fn.filereadable(git_dir) == 1 then
     files = vim.fn.systemlist({
       "git",
+      -- git 默认 core.quotePath=true：非 ASCII 字节被打印成八进制转义
+      -- （"\346\226\207..."），于是 @ 文件列表里中文件名变成一串数字。
+      -- 关掉它，让 ls-files 直接输出原始 UTF-8。
+      "-c",
+      "core.quotePath=false",
       "-C",
       root,
       "ls-files",

@@ -60,6 +60,17 @@ ui.open_input()
 local lines = vim.api.nvim_buf_get_lines(ui.input_buf(), 0, -1, false)
 h.assert_eq(table.concat(lines, "\n"), "CLIPBOARD_YANK", "injected pending yank")
 
+-- 多行 yank 预填后，光标必须停在全部内容末尾（第 1 行行尾是老 bug）
+ui.close_input()
+ui._set_pending_yank_for_test("line_A\nline_B\nline_C")
+ui.open_input()
+lines = vim.api.nvim_buf_get_lines(ui.input_buf(), 0, -1, false)
+h.assert_eq(table.concat(lines, "\n"), "line_A\nline_B\nline_C", "multi-line injected")
+local c_row, c_col = unpack(vim.api.nvim_win_get_cursor(vim.api.nvim_get_current_win()))
+h.assert_eq(c_row, 3, "cursor at last pasted row")
+h.assert_eq(c_col, #"line_C", "cursor at end of pasted content")
+
+
 -- no pending yank → empty box (not leftover / OS clipboard)
 ui.close_input()
 ui._set_pending_yank_for_test(nil)
