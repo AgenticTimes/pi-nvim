@@ -187,11 +187,17 @@ local function map_keys(bufnr)
     k.prev_file or "[f",
     "]h",
     "[h",
+    "]",
+    "[",
+    "a",
+    "A",
+    "r",
+    "R",
     "q",
   }) do
     pcall(vim.keymap.del, "n", lhs, { buffer = bufnr })
   end
-  -- Preview-first: no a/r gate. Commands :PiAccept / :PiReject still work.
+  -- Preview-first gallery + inline a/r (a/r accept/reject current, A/R all).
   vim.keymap.set("n", k.next_file or "]f", function()
     M.next(1)
   end, vim.tbl_extend("force", opts, { desc = "pi: next pending file" }))
@@ -204,6 +210,26 @@ local function map_keys(bufnr)
   vim.keymap.set("n", "[h", function()
     M.next_hunk(-1)
   end, vim.tbl_extend("force", opts, { desc = "pi: prev hunk" }))
+  -- Bare [ / ] jump hunks (alias of [h / ]h).
+  vim.keymap.set("n", "]", function()
+    M.next_hunk(1)
+  end, vim.tbl_extend("force", opts, { desc = "pi: next hunk" }))
+  vim.keymap.set("n", "[", function()
+    M.next_hunk(-1)
+  end, vim.tbl_extend("force", opts, { desc = "pi: prev hunk" }))
+  -- Accept/reject current file (write_on_accept writes on accept) + all.
+  vim.keymap.set("n", "a", function()
+    M.accept()
+  end, vim.tbl_extend("force", opts, { desc = "pi: accept current file + save" }))
+  vim.keymap.set("n", "R", function()
+    M.reject_all()
+  end, vim.tbl_extend("force", opts, { desc = "pi: reject all" }))
+  vim.keymap.set("n", "r", function()
+    M.reject()
+  end, vim.tbl_extend("force", opts, { desc = "pi: reject current file" }))
+  vim.keymap.set("n", "A", function()
+    M.accept_all()
+  end, vim.tbl_extend("force", opts, { desc = "pi: accept all" }))
   vim.keymap.set("n", "q", function()
     M.quit()
   end, vim.tbl_extend("force", opts, { desc = "pi: close preview" }))
