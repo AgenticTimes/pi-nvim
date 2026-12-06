@@ -18,7 +18,7 @@
 - Review policy: apply-then-review; Accept removes from pending list; Reject restores BEFORE.
 - Zero third-party Neovim runtime deps for MVP (optional picker later via `vim.ui.select` fallback).
 - Keep spike demos under `scripts/` working until product `:Pi` replaces them.
-- Repo root: `/Users/meetai/source/pi.nvim` (init git on first commit if missing).
+- Repo root: `~/source/pi.nvim` (init git on first commit if missing).
 
 ## File Structure (create)
 
@@ -67,7 +67,7 @@ pi.nvim/
 - [ ] **Step 1: Init git (if needed) and create stub modules**
 
 ```bash
-cd /Users/meetai/source/pi.nvim
+cd ~/source/pi.nvim
 git init
 ```
 
@@ -121,7 +121,7 @@ end, {})
 - [ ] **Step 3: Run harness (expect pass with empty/smoke)**
 
 ```bash
-cd /Users/meetai/source/pi.nvim && nvim -u NONE -l tests/run.lua
+cd ~/source/pi.nvim && nvim -u NONE -l tests/run.lua
 ```
 Expected: exit 0 (or “0 tests” then add `tests/smoke_test.lua` asserting `require("pi.config").opts.keys.accept == "a"`).
 
@@ -372,14 +372,14 @@ git commit -am "docs: Wave 1 usage and keymap setup"
 - [ ] **Step 1: Run unit suite**
 
 ```bash
-cd /Users/meetai/source/pi.nvim && nvim -u NONE -l tests/run.lua
+cd ~/source/pi.nvim && nvim -u NONE -l tests/run.lua
 ```
 Expected: all PASS.
 
 - [ ] **Step 2: Live multifile + accept (real pi)**
 
 ```bash
-cd /Users/meetai/source/pi.nvim && nvim -c "lua require('pi').setup({}); vim.cmd('Pi')"
+cd ~/source/pi.nvim && nvim -c "lua require('pi').setup({}); vim.cmd('Pi')"
 ```
 Or spike: `nvim -c "luafile scripts/demo_multifile_ui.lua"` then press `a` thrice until list empty.
 

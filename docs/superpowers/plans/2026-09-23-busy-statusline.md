@@ -42,7 +42,7 @@
 ### Task 3: Wire host lualine + README
 
 **Files:**
-- Modify: `/Users/meetai/.config/nvim/lua/plugins/statusline.lua`
+- Modify: `~/.config/nvim/lua/plugins/statusline.lua`
 - Modify: `README.md` (one line under suggested keys / UI)
 
 - [x] **Step 1: prepend pi busy component to `lualine_x` with `cond`**

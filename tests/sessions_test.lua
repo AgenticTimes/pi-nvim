@@ -6,19 +6,21 @@ package.loaded["pi.sessions"] = nil
 local sessions = require("pi.sessions")
 
 -- encoding matches pi getDefaultSessionDirPath
-local dir = sessions.session_dir_for("/Users/meetai/source/pi")
-h.assert_truthy(dir:match("%-%-Users%-meetai%-source%-pi%-%-$"), "encode path: " .. dir)
+local cwd = "/tmp/pi-test/source/pi"
+local dir = sessions.session_dir_for(cwd)
+h.assert_truthy(dir:match("%-%-tmp%-pi%-test%-source%-pi%-%-$"), "encode path: " .. dir)
 
-local dir2 = sessions.session_dir_for("/Users/meetai")
-h.assert_truthy(dir2:match("%-%-Users%-meetai%-%-$"), "encode home: " .. dir2)
+local home_cwd = "/tmp/pi-test"
+local dir2 = sessions.session_dir_for(home_cwd)
+h.assert_truthy(dir2:match("%-%-tmp%-pi%-test%-%-$"), "encode home: " .. dir2)
 
 -- list returns table (may be empty for nvim cwd)
-local items = sessions.list("/Users/meetai")
+local items = sessions.list(home_cwd)
 h.assert_truthy(type(items) == "table", "list table")
 if #items > 0 then
   h.assert_truthy(items[1].path:match("%.jsonl$"), "jsonl path")
   h.assert_truthy(items[1].label and #items[1].label > 0, "label")
-  local latest = sessions.latest("/Users/meetai")
+  local latest = sessions.latest(home_cwd)
   h.assert_eq(latest.path, items[1].path, "latest is newest")
 end
 
