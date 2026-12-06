@@ -1050,8 +1050,10 @@ local function map_ui_keys()
     M.cycle_focus()
   end, opts_i)
 
-  -- Esc closes ask popup (search-style)
-  vim.keymap.set({ "n", "i" }, "<Esc>", function()
+  -- Esc 两步走: 插入态按 Esc 退回普通态（可用 p/motions 等 vim 命令编辑输入，
+  -- 粘贴系统剪贴板直接 p），普通态再按 Esc 才关闭弹窗（search-style）。
+  pcall(vim.keymap.del, "i", "<Esc>", { buffer = input })
+  vim.keymap.set("n", "<Esc>", function()
     vim.cmd("stopinsert")
     M.close_input()
   end, opts_i)

@@ -130,6 +130,29 @@ local function fallback_value(method, message)
   return { value = "error:pi.nvim: " .. message }
 end
 
+--- 把所选模型写入 pi 全局默认 settings.json，供后续新起的 pi 进程使用
+--- （annotate、pi.nvim 新会话等）。路径遵循 $PI_CODING_AGENT_DIR，默认 ~/.pi/agent。
+local function persist_default_model(provider, id)
+  if not (provider and id) then
+    return false
+  end
+  local dir = vim.env.PI_CODING_AGENT_DIR
+  if not dir or dir == "" then
+    dir = vim.fn.expand("~/.pi/agent")
+  end
+  local path = dir .. "/settings.json"
+  local settings = {}
+  if vim.fn.filereadable(path) == 1 then
+    local ok, decoded = pcall(vim.json.decode, table.concat(vim.fn.readfile(path), "\n"))
+    if ok and type(decoded) == "table" then
+      settings = decoded
+    end
+  end
+  settings.defaultProvider = provider
+  settings.defaultModel = id
+  return (pcall(vim.fn.writefile, { vim.json.encode(settings) }, path))
+end
+
 local function on_event(ev)
   -- Cover pi race: abort before Agent.activeRun exists returns success, then
   -- the turn still starts. Re-abort immediately if activity resumes in the
@@ -221,10 +244,19 @@ local function on_event(ev)
 
   if ev.type == "response" and ev.command == "set_model" then
     if ev.success then
-      local m = ev.data and (ev.data.model or ev.data) or {}
+      local dm = ev.data or {}
+      local mm = dm.model or dm
+      local provider = mm.provider or dm.provider
+      local id = mm.id or dm.id
+      local m = mm
       local label = (m.provider and m.id) and (m.provider .. "/" .. m.id) or vim.inspect(m):sub(1, 80)
+      -- 选中即设为 pi 全局默认（只在 set_model 真正成功后落盘，避免存了没授权的模型）
+      local persisted = false
+      if provider and id and require("pi.config").opts.persist_model_default ~= false then
+        persisted = persist_default_model(provider, id)
+      end
       vim.schedule(function()
-        vim.notify("pi: model → " .. label, vim.log.levels.INFO)
+        vim.notify("pi: model → " .. label .. (persisted and "（已设为默认）" or ""), vim.log.levels.INFO)
         pcall(function()
           require("pi.ui").refresh_title()
         end)

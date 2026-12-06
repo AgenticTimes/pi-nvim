@@ -85,6 +85,10 @@ M.opts = {
   export_open = true,
   --- on first RPC start, switch to newest session for cwd and hydrate chat
   resume_last = true,
+  --- 在 pi.nvim 里选中模型（<Leader>am pick）时，同时把它写进 pi 全局默认
+  --- （~/.pi/agent/settings.json，遵循 $PI_CODING_AGENT_DIR），让之后新起的
+  --- pi 进程（annotate、新会话等）默认使用它。设为 false 只改当前会话。
+  persist_model_default = true,
 }
 
 function M.setup(opts)
