@@ -76,10 +76,9 @@ function M.edit_path_label(rel)
   if path == "" then
     return ""
   end
-  if vim.fn.strdisplaywidth(path) > 22 then
-    path = vim.fn.fnamemodify(path, ":t")
-  end
-  return path
+  -- 写全路径：~ 化保留目录层次（basename 砍掉目录，跨项目同名文件分不清）。
+  -- 相对路径/已是 ~ 开头的原样保留。
+  return vim.fn.fnamemodify(path, ":~")
 end
 
 --- Preferred arg keys for a one-line chrome summary (first hit wins).
@@ -177,7 +176,7 @@ function M.chrome_label(name, args, ok, count)
   if n == "bash" or n == "shell" or n == "run" then
     local cmd = args.command
     if cmd and tostring(cmd) ~= "" then
-      return trunc_disp("$ " .. one_line(cmd), 44) .. suffix
+      return trunc_disp("$ " .. one_line(cmd), 56) .. suffix
     end
   end
 
@@ -189,15 +188,12 @@ function M.chrome_label(name, args, ok, count)
       or n:find("search", 1, true)
     )
   then
-    local p = tostring(args.path)
-    if vim.fn.strdisplaywidth(p) > 24 then
-      p = vim.fn.fnamemodify(p, ":t")
-    end
+    local p = vim.fn.fnamemodify(tostring(args.path), ":~")
     local extra = args.pattern or args.regexp or args.query
     if extra and tostring(extra) ~= "" then
-      return trunc_disp(p .. " · " .. tostring(extra), 40) .. suffix
+      return trunc_disp(p .. " · " .. tostring(extra), 56) .. suffix
     end
-    return trunc_disp(n .. " · " .. p, 40) .. suffix
+    return trunc_disp(n .. " · " .. p, 56) .. suffix
   end
 
   -- Universal fallback: {name} · {best arg} (or just {name}).
@@ -206,10 +202,10 @@ function M.chrome_label(name, args, ok, count)
     return trunc_disp(n, 40) .. suffix
   end
   local one = one_line(val)
-  if pathish(key) and vim.fn.strdisplaywidth(one) > 24 then
-    one = vim.fn.fnamemodify(one, ":t")
+  if pathish(key) then
+    one = vim.fn.fnamemodify(one, ":~")
   end
-  return trunc_disp(n .. " · " .. one, 44) .. suffix
+  return trunc_disp(n .. " · " .. one, 56) .. suffix
 end
 
 --- Arg keys already shown on the chrome label — omit from the body.
@@ -291,27 +287,18 @@ function M.collapse_tool_lines(full, expanded, has_err)
   if has_diff then
     return full
   end
-  -- Chrome-summary tools: spacer-only body folds to a single blank row.
+  -- Chrome-summary tools: successful runs fold the body away entirely —
+  -- the chrome bar (`bash · $ cmd ✓`) is the whole collapsed view; the
+  -- full body stays one <C-r> away (payload float).
   if full[1] == "" and not has_err then
-    if #full == 1 then
-      return { "" }
-    end
-    local preview = trunc_disp(full[2], 72)
-    local hidden = #full - 2
-    if hidden <= 0 then
-      return { preview }
-    end
-    return {
-      preview,
-      string.format("  … +%d lines  ftt to expand", hidden),
-    }
+    return { "" }
   end
   local header = trunc_disp(full[1], 64)
   if #full == 1 then
     if header == full[1] then
       return full
     end
-    return { header, "  … ftt to expand" }
+    return { header, "  … <C-r> full" }
   end
   local preview = trunc_disp(full[2], 72)
   local hidden = #full - 2
@@ -321,7 +308,7 @@ function M.collapse_tool_lines(full, expanded, has_err)
   return {
     header,
     preview,
-    string.format("  … +%d lines  ftt to expand", hidden),
+    string.format("  … +%d lines", hidden),
   }
 end
 
@@ -401,7 +388,8 @@ function M.edit_diff_lines(rel, before, after)
   return out
 end
 
---- Collapsed thinking box (default expanded; ftk toggles).
+--- Collapsed thinking box (default expanded; <localleader>tk toggles,
+--- <C-r> floats the full text).
 function M.collapse_thinking_lines(full, expanded)
   full = full or {}
   if expanded or #full == 0 then
@@ -412,11 +400,11 @@ function M.collapse_thinking_lines(full, expanded)
     if header == full[1] then
       return full
     end
-    return { header, "  … ftk to expand" }
+    return { header, "  … <C-r> full" }
   end
   return {
     header,
-    string.format("  … +%d lines  ftk to expand", #full - 1),
+    string.format("  … +%d lines", #full - 1),
   }
 end
 

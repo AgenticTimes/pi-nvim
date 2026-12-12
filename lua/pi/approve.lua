@@ -47,6 +47,18 @@ local function respond(id, fields)
   require("pi.client").send(msg)
 end
 
+--- Leave a visible trace in the chat for auto-passed approvals so the user
+--- can audit what was allowed (and diff it later via the review list).
+local function log_decision(title, outcome)
+  vim.schedule(function()
+    pcall(function()
+      local render = require("pi.render")
+      local chat = require("pi.ui").chat_buf()
+      render.append(chat, string.format("· approve %s → %s", title or "?", outcome))
+    end)
+  end)
+end
+
 local function is_safe_title(title)
   title = title or ""
   for _, pat in ipairs(SAFE_TITLE_PATTERNS) do
@@ -102,6 +114,7 @@ function M.handle(req)
     local decided = decide_confirm(req.title)
     if decided ~= nil then
       respond(req.id, { confirmed = decided })
+      log_decision(req.title, decided and "yes (auto)" or "no (auto)")
       return true
     end
     vim.schedule(function()
@@ -132,10 +145,12 @@ function M.handle(req)
         value = value.value
       end
       respond(req.id, { value = value })
+      log_decision(req.title, string.format("auto → %s", tostring(value)))
       return true
     end
     if M.mode() == "deny" then
       respond(req.id, { cancelled = true })
+      log_decision(req.title, "cancelled (auto)")
       return true
     end
     vim.schedule(function()
@@ -157,6 +172,7 @@ function M.handle(req)
   if method == "input" then
     if M.mode() == "deny" then
       respond(req.id, { cancelled = true })
+      log_decision(req.title, "cancelled (auto)")
       return true
     end
     vim.schedule(function()

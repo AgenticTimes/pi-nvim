@@ -24,6 +24,9 @@ M.opts = {
     preview = "<C-r>",
     --- Chat: pending-file list + cycle with ]f/[f.
     preview_all = "<C-o>",
+    --- Global: open latest pending diff; if review chrome is already up,
+    --- jump to the next pending file (wraps).
+    diff = "<leader>ad",
     next_file = "]f",
     prev_file = "[f",
     mention = "@",
@@ -56,13 +59,23 @@ M.opts = {
   slot_min_width = 24,
   slot_min_height = 6,
   write_on_accept = true,
+  --- agent 回合结束时是否把待审 buffer 静默写盘。默认 false:agent 的修改
+  --- 只留在 buffer 里,由你显式 accept(写盘)/reject(回滚)决定去留。
+  --- 设为 true 恢复旧行为(每次回合结束自动写盘,可能覆盖你未保存的编辑)。
+  write_on_agent_end = false,
   rpc_timeout = 30,
   busy_submit = "steer", -- "steer" | "followUp" when agent is streaming
   --- stream thinking as gray text (no role labels; OpenCode-style)
   show_thinking = true,
   --- Thinking + successful tools stay open until agent_end, then fold together
-  --- (avoids mid-turn expand/collapse jitter). Errors stay open. ftk/ftt still toggle.
+  --- (avoids mid-fold expand/collapse jitter). Errors stay open. <localleader>tc/tk still toggle.
   auto_fold = true,
+  --- After each agent_end, auto-enable render-markdown.nvim on chat buffers so
+  --- the finished answer reads as rendered markdown; disabled again on
+  --- agent_start while streaming. Requires the host to list "pi-chat" in
+  --- render-markdown file_types (with a per-filetype enabled=false override);
+  --- missing plugin or unattached buffer = silent no-op.
+  markdown_preview = true,
   --- "auto" = builtins + nvim host tools; "chat" = --no-tools
   mode = "auto",
   -- Soft tool preference (pi has no priority API). Default drops disk

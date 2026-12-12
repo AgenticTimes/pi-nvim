@@ -53,6 +53,17 @@ function M.setup(opts)
       require("pi.slots").maximize_ask()
     end, { desc = "pi: maximize slot #N / restore tiles" })
   end
+  if keys.diff and keys.diff ~= "" then
+    vim.keymap.set("n", keys.diff, function()
+      local review = require("pi.review")
+      -- Review chrome already up → jump to the next pending file (wraps).
+      if review.is_open() then
+        review.next(1)
+      else
+        review.preview()
+      end
+    end, { desc = "pi: open pending diff / next pending file" })
+  end
   if cfg.bootstrap then
     vim.api.nvim_create_autocmd("VimEnter", {
       once = true,

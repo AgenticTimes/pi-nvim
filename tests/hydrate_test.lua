@@ -17,18 +17,21 @@ h.assert_truthy(t:find("2 tool call", 1, true), "counts tools")
 h.assert_truthy(t:find("secret", 1, true), "includes thinking")
 h.assert_false(t:find("### thinking", 1, true), "no thinking header")
 
--- normalize_messages skips toolResult
+-- normalize_messages keeps toolResult entries (payload for <C-r>), but they
+-- must never render as chat body.
 local msgs = render.normalize_messages({
   messages = {
     { role = "user", content = { { type = "text", text = "hi" } } },
-    { role = "toolResult", content = { { type = "text", text = "noise" } } },
+    { role = "toolResult", toolCallId = "t1", content = { { type = "text", text = "noise" } } },
     { role = "assistant", content = "ok" },
     { message = { role = "user", content = "nested" } },
   },
 })
-h.assert_eq(#msgs, 3, "user+assistant+nested user")
+h.assert_eq(#msgs, 4, "user+toolResult+assistant+nested user")
 h.assert_eq(msgs[1].role, "user", "role1")
-h.assert_eq(msgs[2].role, "assistant", "role2")
+h.assert_eq(msgs[2].role, "toolResult", "role2 toolResult kept")
+h.assert_eq(msgs[2].toolCallId, "t1", "toolCallId kept")
+h.assert_eq(msgs[3].role, "assistant", "role3")
 
 -- hydrate paints chat
 local b = vim.api.nvim_create_buf(false, true)

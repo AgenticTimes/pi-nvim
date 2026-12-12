@@ -98,7 +98,41 @@ function M.ensure_buf(path)
       vim.api.nvim_buf_set_lines(b, 0, -1, false, disk)
     end
   end
+  -- 编辑/读取前同步磁盘：干净 buffer 与磁盘分叉时重读磁盘（外部进程——
+  -- 如 agent bash 写盘——的新内容不得被旧 buffer 基线覆盖丢失）。
+  -- 内容比较而非 checktime/mtime——同秒写盘的 mtime 盲区实测免疫。
+  -- 用户 modified（未保存改动）不动：buffer=真相源（B 方案语义）。
+  if vim.api.nvim_buf_is_valid(b) and not vim.bo[b].modified then
+    if vim.fn.filereadable(abs) == 1 then
+      local ok, disk = pcall(vim.fn.readfile, abs)
+      if ok and type(disk) == "table" then
+        local mine = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+        if table.concat(disk, "\n") ~= table.concat(mine, "\n") then
+          vim.api.nvim_buf_set_lines(b, 0, -1, false, disk)
+          vim.bo[b].modified = false -- 重读语义：干净加载，非用户修改
+        end
+      end
+    end
+  end
   return b
+end
+
+-- 写盘前静默同步 mtime 基线：modified+磁盘外部改（W11）场景下跳过 nvim
+-- 默认确认弹窗（用户 cmdheight=0 看不到 prompt）并清除"文件已外部修改"
+-- 标志 → 后续 write 不弹 W11；readonly 失败语义不受影响（正常 write）。
+local function quiet_checktime(b)
+  local id
+  id = vim.api.nvim_create_autocmd("FileChangedShell", {
+    once = true,
+    callback = function()
+      pcall(vim.cmd, 'let v:fcs_choice = ""')
+      return true -- 删除自身
+    end,
+  })
+  pcall(vim.api.nvim_buf_call, b, function()
+    vim.cmd("silent! checktime")
+  end)
+  pcall(vim.api.nvim_del_autocmd, id)
 end
 
 function M.apply(op)
@@ -157,6 +191,18 @@ function M.apply(op)
     if not idx then
       return false, "old_text not found"
     end
+    -- 冲突三态：用户 modified + 磁盘外部改 → 写盘将覆盖外部改动（agent 知情）
+    local conflict = false
+    local absc = canon(path)
+    if vim.bo[b].modified and vim.fn.filereadable(absc) == 1 then
+      local okc, diskc = pcall(vim.fn.readfile, absc)
+      if okc and type(diskc) == "table" then
+        local minec = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+        if table.concat(diskc, "\n") ~= table.concat(minec, "\n") then
+          conflict = true
+        end
+      end
+    end
     local before = vim.deepcopy(lines)
     local replaced = text:sub(1, idx - 1) .. new .. text:sub(idx + #old)
     local new_lines = vim.split(replaced, "\n", { plain = true })
@@ -174,10 +220,29 @@ function M.apply(op)
       path = abs,
       rel = rel,
       before = before,
+      after = vim.deepcopy(new_lines),
       buf = b,
       changed_row = changed_row,
+      source = "buffer",
     })
-    return true, "edited " .. rel
+    -- buffer = 真相源：编辑成功立即写盘（含用户未保存改动合体）。
+    -- 写盘失败必须在返回值里告知 agent —— 否则它以为磁盘已同步，后续
+    -- bash/read 全在旧磁盘上跑（buffer/磁盘裂脑）。
+    -- write!：用户 modified + 磁盘外部改（W11）时跳过 nvim 确认弹窗——
+    -- 用户 cmdheight=0 根本看不到 prompt，agent 编辑语义优先。
+    local disk_note = ""
+    if vim.api.nvim_buf_is_valid(b) and vim.bo[b] and vim.bo[b].buftype == "" then
+      quiet_checktime(b)
+      local wok, werr = pcall(vim.api.nvim_buf_call, b, function()
+        vim.cmd("silent write")
+      end)
+      if not wok then
+        disk_note = " (disk write FAILED — disk is stale: " .. tostring(werr):gsub("\n.*", "") .. ")"
+      elseif conflict then
+        disk_note = " (overwrote external disk changes — buffer had unsaved user edits)"
+      end
+    end
+    return true, "edited " .. rel .. disk_note
   end
 
   if op.op == "open" then

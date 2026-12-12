@@ -20,6 +20,13 @@ h.assert_eq(#p3, 0, "skip /dev/null")
 local p4 = W.extract_write_paths("nvim_replace_in_buffer", { path = "demo/x.lua" })
 h.assert_eq(#p4, 1, "replace path")
 
+-- CJK 路径(桌面 软链目录等)不得在多字节处截断 —— 曾提取成 $HOME/ 导致 diff 失效
+local p5 = W.bash_write_paths("cat > /home/u/桌面/app/out.md <<'EOF'\nx\nEOF")
+h.assert_eq(#p5, 1, "CJK 路径提取")
+h.assert_truthy(p5[1]:find("out%.md"), "CJK 路径完整到文件名: " .. tostring(p5[1]))
+local p6 = W.bash_write_paths("echo x | tee /home/u/桌面/日志.txt")
+h.assert_truthy(p6[1] and p6[1]:find("日志%.txt"), "CJK tee 路径: " .. tostring(p6[1]))
+
 -- integration: bash write → mini-diff chrome
 package.loaded["pi.render"] = nil
 package.loaded["pi.render.tools"] = nil

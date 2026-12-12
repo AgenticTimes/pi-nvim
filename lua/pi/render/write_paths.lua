@@ -77,7 +77,7 @@ function M.bash_write_paths(command)
   end
 
   -- cat > path <<…  /  cat >> path <<…
-  for path in command:gmatch("cat%s+>>?%s*([%w%._%-/%~]+)%s*<<") do
+  for path in command:gmatch("cat%s+>>?%s*([%w%._%-/%~\128-\255]+)%s*<<") do
     push_unique(out, seen, path)
   end
   for path in command:gmatch("cat%s+>>?%s*['\"]([^'\"]+)['\"]%s*<<") do
@@ -88,13 +88,13 @@ function M.bash_write_paths(command)
   for path in command:gmatch("tee%s+%-a%s+['\"]([^'\"]+)['\"]") do
     push_unique(out, seen, path)
   end
-  for path in command:gmatch("tee%s+%-a%s+([%w%._%-/%~]+)") do
+  for path in command:gmatch("tee%s+%-a%s+([%w%._%-/%~\128-\255]+)") do
     push_unique(out, seen, path)
   end
   for path in command:gmatch("tee%s+['\"]([^'\"]+)['\"]") do
     push_unique(out, seen, path)
   end
-  for path in command:gmatch("tee%s+([%w%._%-/%~]+)") do
+  for path in command:gmatch("tee%s+([%w%._%-/%~\128-\255]+)") do
     push_unique(out, seen, path)
   end
 
@@ -104,7 +104,7 @@ function M.bash_write_paths(command)
       push_unique(out, seen, path)
     end
   end
-  for op, path in command:gmatch("(>>?)%s*([%w%._%-/%~]+)") do
+  for op, path in command:gmatch("(>>?)%s*([%w%._%-/%~\128-\255]+)") do
     if op and not path:match("^&") then
       push_unique(out, seen, path)
     end

@@ -148,8 +148,73 @@ local function format_md_sep(cell, width)
   return (left and ":" or "-") .. string.rep("-", math.max(0, inner - 1)) .. (right and ":" or "")
 end
 
+--- 按 disp_w 截断到 max 并加省略号（CJK 安全，二分）。
+function M.trunc_disp(s, max)
+  if M.disp_w(s) <= max then
+    return s
+  end
+  local n = vim.fn.strchars(s)
+  local lo, hi = 0, n
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if M.disp_w(vim.fn.strcharpart(s, 0, mid)) <= max - 1 then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return vim.fn.strcharpart(s, 0, lo) .. "…"
+end
+
+--- 把破碎的 markdown 表格行拼回完整行。
+--- 流式模型输出常见破碎形态：`| 项 |` 后跟无首管道的 `内容 |` 碎片、
+--- 被撕开的分隔行。规则：完整行（首尾 | 且 ≥2 管道）独立成行；其余行
+--- 拼到前一行（前一行去尾 |，碎片自带尾 | 复用，没有则补）。
+--- 前驱不是表格行时原样保留（普通文本不吞）。
+function M.merge_md_fragments(lines)
+  -- 全块最大管道数（列数上界）：前驱行不满列 → 碎片开新单元格（补 |）；
+  -- 已满列 → 单元格内折行（空格连）。
+  local maxpipes = 0
+  for _, line in ipairs(lines) do
+    local t = vim.trim(line or "")
+    local n = select(2, t:gsub("|", ""))
+    if n > maxpipes then
+      maxpipes = n
+    end
+  end
+  local rows = {}
+  for _, line in ipairs(lines) do
+    local t = vim.trim(line or ""):gsub("%s+", " ")
+    if t == "" then
+      rows[#rows + 1] = t
+    elseif M.is_md_table_row(t) then
+      rows[#rows + 1] = t
+    else
+      local prev = rows[#rows]
+      if type(prev) == "string" and M.is_md_table_row(prev) then
+        local p = prev:gsub("%s*|%s*$", "")
+        local f = t:gsub("%s+|$", " |")
+        if f:sub(-1) ~= "|" then
+          f = f .. " |"
+        end
+        local prev_pipes = select(2, prev:gsub("|", ""))
+        if prev_pipes < maxpipes then
+          rows[#rows] = p .. " | " .. f
+        else
+          rows[#rows] = p .. " " .. f
+        end
+      else
+        rows[#rows + 1] = t
+      end
+    end
+  end
+  return rows
+end
+
 --- Pad markdown table columns to equal display width (CJK-safe).
-function M.align_md_table(raw_lines)
+--- Optional `budget` caps total width: wider columns are capped and their
+--- cells truncated with "…" so a fat table stays inside the bubble.
+function M.align_md_table(raw_lines, budget)
   local rows = {}
   for _, line in ipairs(raw_lines) do
     rows[#rows + 1] = M.split_md_cells(line)
@@ -172,6 +237,22 @@ function M.align_md_table(raw_lines)
       end
     end
   end
+  -- Budget cap: keep the assembled table inside `budget` display cells.
+  if budget and budget > 12 then
+    local overhead = 4 + 3 * (ncols - 1)
+    local need = overhead
+    for c = 1, ncols do
+      need = need + widths[c]
+    end
+    if need > budget then
+      local cap = math.max(6, math.floor((budget - overhead) / ncols))
+      for c = 1, ncols do
+        if widths[c] > cap then
+          widths[c] = cap
+        end
+      end
+    end
+  end
   local out = {}
   for _, r in ipairs(rows) do
     local parts = {}
@@ -181,6 +262,9 @@ function M.align_md_table(raw_lines)
       if sep then
         parts[c] = format_md_sep(cell == "" and "---" or cell, widths[c])
       else
+        if M.disp_w(cell) > widths[c] then
+          cell = M.trunc_disp(cell, widths[c])
+        end
         parts[c] = pad_md_cell(cell, widths[c])
       end
     end

@@ -59,6 +59,47 @@ local function next_capped_line(f, cap)
   end
 end
 
+--- 从尾部反查最新 session_info：pi 的改名（--name / RPC set_session_name）
+--- 是 append 到文件末尾的，头部 40 行扫描会 miss。块大小 64KB 足够。
+---@return string|nil|false  nil=尾部无条目，false=显式清除(空名)，string=名字
+local function tail_session_info(path)
+  local ok, size = pcall(function()
+    local f = io.open(path, "r")
+    if not f then
+      return nil
+    end
+    local s = f:seek("end")
+    f:close()
+    return s
+  end)
+  if not ok or type(size) ~= "number" or size <= 0 then
+    return nil
+  end
+  local start = math.max(0, size - 65536)
+  local chunk_ok, chunk = pcall(function()
+    local f = io.open(path, "r")
+    f:seek("set", start)
+    local c = f:read(size - start)
+    f:close()
+    return c
+  end)
+  if not chunk_ok or not chunk or chunk == "" then
+    return nil
+  end
+  local lines = {}
+  for l in chunk:gmatch("[^\n]+") do
+    lines[#lines + 1] = l
+  end
+  for i = #lines, 1, -1 do
+    local dec_ok, obj = pcall(vim.json.decode, lines[i])
+    if dec_ok and type(obj) == "table" and obj.type == "session_info" then
+      local n = type(obj.name) == "string" and obj.name:match("^%s*(.-)%s*$") or ""
+      return n ~= "" and n or false
+    end
+  end
+  return nil
+end
+
 local function peek_meta(path)
   local name, first_user
   local f = io.open(path, "r")
@@ -77,6 +118,11 @@ local function peek_meta(path)
       if ok and type(obj) == "table" then
         if obj.type == "session" and obj.name then
           name = obj.name
+        elseif obj.type == "session_info" then
+          -- pi 的命名条目（--name / set_session_name）：头部可见的也认，
+          -- 最新为准；空名 = 显式清除
+          local n = type(obj.name) == "string" and obj.name:match("^%s*(.-)%s*$") or ""
+          name = n ~= "" and n or nil
         elseif obj.type == "message" and obj.message and obj.message.role == "user" then
           local c = obj.message.content
           if type(c) == "string" then
@@ -102,6 +148,11 @@ local function peek_meta(path)
   f:close()
   if first_user then
     first_user = first_user:gsub("%s+", " "):sub(1, 60)
+  end
+  -- 尾部的 session_info 是最新的（重命名 append 到末尾）：权威，含显式清除
+  local tail = tail_session_info(path)
+  if tail ~= nil then
+    name = tail ~= false and tail or nil
   end
   return { name = name, preview = first_user }
 end
@@ -202,6 +253,14 @@ local function decode_message_line(line)
     return nil
   end
   local role = obj.message.role
+  if role == "toolResult" then
+    -- 历史工具输出: 不单独渲染, 由 render 挂到对应 tool box 的 <C-r> payload
+    return {
+      role = role,
+      toolCallId = obj.message.toolCallId or obj.message.tool_call_id,
+      content = obj.message.content,
+    }
+  end
   if role ~= "user" and role ~= "assistant" then
     return nil
   end

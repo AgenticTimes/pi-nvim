@@ -576,6 +576,14 @@ end
 function M.with_picker(open_fn)
   local had_input = M.is_input_open()
   local saved = lower_pi_floats_for_picker()
+  -- ask 浮窗降到底层（40, 与 backdrop 同层）让任何 picker（zindex≈100+）
+  -- 都能盖住它；done 时恢复原 zindex
+  local saved_input_z
+  if had_input then
+    local cfg = vim.api.nvim_win_get_config(wins.input)
+    saved_input_z = cfg.zindex or ASK_DEFAULT_Z
+    M.set_input_zindex(40)
+  end
   local finished = false
   picker_depth = picker_depth + 1
   local aug = vim.api.nvim_create_augroup("PiPickerAboveAsk", { clear = true })
@@ -601,6 +609,9 @@ function M.with_picker(open_fn)
     pcall(vim.api.nvim_del_augroup_by_id, aug)
     restore_pi_floats(saved)
     if had_input then
+      if saved_input_z then
+        M.set_input_zindex(saved_input_z)
+      end
       refocus_input_win()
     end
   end
@@ -1022,10 +1033,6 @@ local function map_ui_keys()
   local function fold_think()
     require("pi.render").toggle_fold_kind(M.chat_buf(), "thinking")
   end
-  for _, lhs in ipairs({ "ftc", "ftt" }) do
-    vim.keymap.set("n", lhs, fold_tools, vim.tbl_extend("force", opts_c, { desc = "pi: fold/unfold toolcalls" }))
-  end
-  vim.keymap.set("n", "ftk", fold_think, vim.tbl_extend("force", opts_c, { desc = "pi: fold/unfold thinking" }))
   vim.keymap.set("n", "<localleader>tc", fold_tools, vim.tbl_extend("force", opts_c, { desc = "pi: fold/unfold toolcalls" }))
   vim.keymap.set("n", "<localleader>tk", fold_think, vim.tbl_extend("force", opts_c, { desc = "pi: fold/unfold thinking" }))
 
@@ -1033,6 +1040,20 @@ local function map_ui_keys()
   local preview_all = k.preview_all or "<C-o>"
   if preview and preview ~= "" then
     vim.keymap.set("n", preview, function()
+      local R = require("pi.render")
+      local cur = vim.api.nvim_get_current_buf()
+      local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+      local full = R.tool_full_at and R.tool_full_at(cur, row0)
+      if full then
+        local result = R.tool_result_at and R.tool_result_at(cur, row0)
+        require("pi.review").preview_tool(full, result, " tool · full payload ")
+        return
+      end
+      local think = R.think_full_at and R.think_full_at(cur, row0)
+      if think then
+        require("pi.review").preview_tool(think, nil, " thinking · full ")
+        return
+      end
       require("pi.review").preview()
     end, vim.tbl_extend("force", opts_c, { desc = "pi: preview latest edit" }))
   end

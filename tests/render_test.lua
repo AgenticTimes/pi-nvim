@@ -127,7 +127,7 @@ local tjoin = table.concat(vim.api.nvim_buf_get_lines(tb, 0, -1, false), "\n")
 local tl = table.concat(chrome_labels(tb), " | ")
 h.assert_truthy(tl:find("sample", 1, true) or tl:find("read", 1, true), "read chrome: " .. tl)
 h.assert_truthy(tl:find("git status", 1, true) or tl:find("%$ git", 1), "bash chrome: " .. tl)
-h.assert_truthy(tjoin:find("ftt to expand", 1, true) or tl:find("ftt", 1, true), "auto-folded success tools")
+h.assert_truthy(tjoin:find("<C-r> full", 1, true) or tl:find("<C-r>", 1, true), "auto-folded success tools")
 -- remaining args (offset/limit) may stay as folded preview; path is on chrome
 h.assert_truthy(tjoin:find("limit:", 1, true) or tjoin:find("offset:", 1, true) or tl:find("sample", 1, true), "preview or chrome has detail")
 -- errors stay expanded
@@ -169,16 +169,16 @@ render.on_event(lb, {
 })
 render.on_event(lb, { type = "agent_end" })
 local ljoin = table.concat(vim.api.nvim_buf_get_lines(lb, 0, -1, false), "\n")
-h.assert_truthy(ljoin:find("ftt to expand", 1, true), "auto-folded after agent_end: " .. ljoin)
+h.assert_truthy(ljoin:find("… +", 1, true), "auto-folded after agent_end: " .. ljoin)
 h.assert_false(ljoin:find("line7", 1, true), "tail hidden while auto-folded")
 -- Expand/collapse via fold-kind (cursor-based toggle needs a tool row under the
 -- cursor; chrome-summary layouts vary by prior suite windows).
-h.assert_truthy(render.toggle_fold_kind(lb, "tool"), "ftt expands all tools")
+h.assert_truthy(render.toggle_fold_kind(lb, "tool"), ",tc expands all tools")
 ljoin = table.concat(vim.api.nvim_buf_get_lines(lb, 0, -1, false), "\n")
 h.assert_truthy(ljoin:find("line7", 1, true), "tail visible when expanded: " .. ljoin)
-h.assert_truthy(render.toggle_fold_kind(lb, "tool"), "ftt folds all tools")
+h.assert_truthy(render.toggle_fold_kind(lb, "tool"), ",tc folds all tools")
 ljoin = table.concat(vim.api.nvim_buf_get_lines(lb, 0, -1, false), "\n")
-h.assert_truthy(ljoin:find("ftt to expand", 1, true), "collapse marker ftt to expand: " .. ljoin)
+h.assert_truthy(ljoin:find("… +", 1, true), "collapse marker … +N lines: " .. ljoin)
 h.assert_false(ljoin:find("line7", 1, true), "tail hidden while collapsed")
 
 -- assistant text has no role header (OpenCode-style)
@@ -353,7 +353,7 @@ for _, m in ipairs(h.box_marks(b)) do
     end
   end
 end
-h.assert_truthy(think_hint:find("ftk to expand", 1, true), "thinking fold hint on chrome")
+h.assert_truthy(think_hint:find("<C-r> full", 1, true), "thinking fold hint on chrome")
 local answer_line
 for _, l in ipairs(lines) do
   if l:find("final answer", 1, true) then

@@ -5,21 +5,27 @@ package.path = h.root .. "/lua/?.lua;" .. h.root .. "/lua/?/init.lua;" .. packag
 local requested = {}
 package.loaded["pi.runtime"] = {
   ensure_started = function() end,
-}
-package.loaded["pi.client"] = {
-  request = function(obj)
-    table.insert(requested, obj)
+  rpc_client = function()
     return {
-      success = true,
-      data = {
-        commands = {
-          { name = "compact", description = "Compact", source = "builtin" },
-          { name = "fix-tests", description = "Fix tests", source = "prompt" },
-        },
-      },
+      is_running = function()
+        return true
+      end,
+      request = function(obj)
+        table.insert(requested, obj)
+        return {
+          success = true,
+          data = {
+            commands = {
+              { name = "compact", description = "Compact", source = "builtin" },
+              { name = "fix-tests", description = "Fix tests", source = "prompt" },
+            },
+          },
+        }
+      end,
     }
   end,
 }
+package.loaded["pi.client"] = nil
 package.loaded["pi.config"] = nil
 require("pi.config").setup({ rpc_timeout = 1 })
 

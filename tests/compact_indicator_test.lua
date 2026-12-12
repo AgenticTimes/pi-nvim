@@ -15,8 +15,7 @@ local lines = vim.api.nvim_buf_get_lines(ind.floating_buf, 0, -1, false)
 h.assert_eq(lines[1], " C… ", "compacting text")
 
 ind.update({ compacting = false, auto = true })
-lines = vim.api.nvim_buf_get_lines(ind.floating_buf, 0, -1, false)
-h.assert_eq(lines[1], " AC ", "auto-compact text")
+h.assert_false(ind.floating_win and vim.api.nvim_win_is_valid(ind.floating_win or -1), "AC 徽标已移除(auto on 不再显示)")
 
 ind.update({ compacting = false, auto = false })
 h.assert_false(ind.floating_win and vim.api.nvim_win_is_valid(ind.floating_win or -1), "hidden when auto off")

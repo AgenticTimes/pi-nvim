@@ -4,6 +4,8 @@ local session = require("pi.session")
 
 local M = {}
 local file_idx = 0
+--- True while the BEFORE/AFTER review chrome (winbar/split) is up.
+local open_state = false
 local list_buf, list_win, before_win, code_win
 --- Buffer that was in code_win before preview swapped in the AFTER file.
 --- `<C-r>` often runs from the pi chat float — without restore, `q` leaves
@@ -13,6 +15,136 @@ local show_list = true
 local hint_ns = vim.api.nvim_create_namespace("pi_review_hint")
 local hint_buf ---@type integer|nil
 local PREVIEW_HINT = " ]f/[f file · ]h/[h hunk · q close "
+
+--- Exact line-list equality.
+local function lines_eq(a, b)
+  a, b = a or {}, b or {}
+  if #a ~= #b then
+    return false
+  end
+  for i = 1, #a do
+    if a[i] ~= b[i] then
+      return false
+    end
+  end
+  return true
+end
+
+--- Read a file's lines; {} when unreadable.
+local function disk_lines(path)
+  if not path or vim.fn.filereadable(path) ~= 1 then
+    return {}
+  end
+  local ok, d = pcall(vim.fn.readfile, path)
+  if ok and type(d) == "table" then
+    return d
+  end
+  return {}
+end
+
+--- Recompute 'modified' by comparing buffer content to the disk file.
+--- Forcing modified=false blindly used to make a reverted buffer claim it
+--- matched the disk while autoread/:e silently resurrected disk content.
+local function sync_modified(buf, path)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local cur = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  pcall(function()
+    vim.bo[buf].modified = not lines_eq(cur, disk_lines(path))
+  end)
+end
+
+--- Detached nofile copy of what a disk-side command wrote, used as the
+--- AFTER pane when the real buffer must stay untouched (user edits pending).
+local function ensure_scratch_after(rel, lines)
+  local name = "pi://after/" .. tostring(rel or "?")
+  local b = vim.fn.bufnr(name)
+  if not (b > 0 and vim.api.nvim_buf_is_valid(b)) then
+    if b > 0 then
+      pcall(vim.api.nvim_buf_delete, b, { force = true })
+    end
+    b = vim.api.nvim_create_buf(false, true)
+    pcall(vim.api.nvim_buf_set_name, b, name)
+  end
+  vim.bo[b].buftype = "nofile"
+  vim.bo[b].bufhidden = "hide"
+  vim.api.nvim_buf_set_lines(b, 0, -1, false, lines or {})
+  return b
+end
+
+--- Put `lines` back on disk for a disk-source entry, then reload the real
+--- buffer only when it mirrors the command output (a buffer holding the
+--- user's unsaved work is never reloaded or written).
+local function apply_disk_state(t, lines)
+  pcall(vim.fn.writefile, lines or t.before or {}, t.path)
+  local real = require("pi.host_tools").buffer_for(t.path)
+  if real and vim.api.nvim_buf_is_valid(real) then
+    local cur = vim.api.nvim_buf_get_lines(real, 0, -1, false)
+    if not vim.bo[real].modified or lines_eq(cur, t.after or {}) then
+      vim.api.nvim_buf_set_lines(real, 0, -1, false, disk_lines(t.path))
+      vim.bo[real].modified = false
+    end
+  end
+end
+
+--- Winbar hint for the AFTER pane: right-aligned a/r cue (PiReview hl).
+local function review_winbar_hint()
+  if vim.fn.hlexists("PiReview") == 0 then
+    pcall(vim.api.nvim_set_hl, 0, "PiReview", { fg = 0xe0af68, bold = true })
+  end
+  return "%=%#PiReview#a accept · r reject%*"
+end
+
+--- Register a disk-side change (bash `>` / sed -i / tee …) for review.
+--- Mirrors what changed on disk into the open buffer ONLY when that buffer
+--- has no unsaved user work; otherwise preview from a detached scratch copy
+--- and leave the user's buffer — and its edits — completely alone.
+function M.register_disk_change(changed)
+  if type(changed) ~= "table" or not changed.path then
+    return
+  end
+  local host = require("pi.host_tools")
+  local b = host.ensure_buf(changed.path)
+  if not b then
+    return
+  end
+  local row = 1
+  for i = 1, math.max(#(changed.before or {}), #(changed.after or {})) do
+    if (changed.before[i] or "") ~= (changed.after[i] or "") then
+      row = i
+      break
+    end
+  end
+  local preview_buf = b
+  local cur = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+  local diverged = vim.bo[b].modified and not lines_eq(cur, changed.after)
+  if diverged then
+    preview_buf = ensure_scratch_after(changed.rel or changed.path, changed.after)
+    vim.schedule(function()
+      vim.notify(
+        "pi: " .. tostring(changed.rel or changed.path)
+          .. " 在磁盘上被命令修改，但 buffer 里有你未保存的改动，已保留 buffer 不动；"
+          .. "预览用的是磁盘版本，r 可还原磁盘，a 保留磁盘版本",
+        vim.log.levels.WARN
+      )
+    end)
+  else
+    -- In sync (or never modified): safe to mirror what bash wrote.
+    if vim.fn.filereadable(changed.path) == 1 then
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, changed.after or {})
+    end
+  end
+  session.record_edit({
+    path = changed.path,
+    rel = changed.rel or changed.path,
+    before = changed.before or {},
+    after = changed.after or {},
+    buf = preview_buf,
+    changed_row = row,
+    source = "disk",
+  })
+end
 
 local function clear_hint()
   if hint_buf and vim.api.nvim_buf_is_valid(hint_buf) then
@@ -99,6 +231,7 @@ function M.close(prefer_buf)
     end
   end
   code_win_restore_buf = nil
+  open_state = false
 end
 
 --- User pressed `q`: leave preview and return focus to the pi chat UI.
@@ -257,6 +390,14 @@ function M.open(idx, opts)
   end
   file_idx = idx
   local t = touched[idx]
+  if not t.buf or not vim.api.nvim_buf_is_valid(t.buf) then
+    -- AFTER pane (e.g. a scratch copy) was wiped: drop the stale entry and
+    -- keep going instead of erroring into a dead preview.
+    session.remove_touched(idx)
+    vim.notify("pi: " .. t.rel .. " 的预览 buffer 已失效，跳过", vim.log.levels.WARN)
+    M.open(math.min(idx, #session.touched()), { list = show_list })
+    return
+  end
   close_diff()
 
   -- ensure we have a code window: use current (often the pi chat float)
@@ -272,7 +413,7 @@ function M.open(idx, opts)
   end
   vim.api.nvim_set_current_win(code_win)
   vim.api.nvim_win_set_buf(code_win, t.buf)
-  pcall(vim.api.nvim_set_option_value, "winbar", " AFTER " .. t.rel .. "  [q] close ", { win = code_win })
+  pcall(vim.api.nvim_set_option_value, "winbar", " AFTER " .. t.rel .. "  [q] close  " .. review_winbar_hint(), { win = code_win })
 
   if show_list then
     if not list_win or not vim.api.nvim_win_is_valid(list_win) then
@@ -323,6 +464,18 @@ function M.open(idx, opts)
   if show_list then
     redraw_list()
   end
+  open_state = true
+end
+
+--- True while the review chrome (BEFORE/AFTER preview) is up.
+--- Window-validity checked: closing the preview via anything other than
+--- `q`/`:PiDiff` (e.g. `:close`) must not leave a stale open flag that
+--- turns <leader>ad into a silent no-op.
+function M.is_open()
+  if not open_state or not code_win then
+    return false
+  end
+  return vim.api.nvim_win_is_valid(code_win)
 end
 
 --- Preview latest (or indexed) touched file — no pending list sidebar.
@@ -335,21 +488,75 @@ function M.preview(idx)
   M.open(idx or n, { list = false })
 end
 
+--- Tool payload float: full (un-collapsed) tool body + stdout/stderr.
+--- Opened by <C-r> when the cursor sits on a tool box in the chat pane.
+function M.preview_tool(full, result, title)
+  local lines = {}
+  for _, l in ipairs(full or {}) do
+    lines[#lines + 1] = l
+  end
+  if result and result ~= "" then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "── output ──"
+    for _, l in ipairs(vim.split(result, "\n", { plain = true })) do
+      lines[#lines + 1] = l
+    end
+  end
+  if #lines == 0 then
+    return
+  end
+  local b = vim.api.nvim_create_buf(false, true)
+  vim.bo[b].buftype = "nofile"
+  vim.bo[b].bufhidden = "wipe"
+  vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
+  local w = math.max(40, math.floor(vim.o.columns * 0.8))
+  local hgt = math.max(10, math.floor(vim.o.lines * 0.8))
+  local win = vim.api.nvim_open_win(b, true, {
+    relative = "editor",
+    row = math.floor((vim.o.lines - hgt) / 2),
+    col = math.floor((vim.o.columns - w) / 2),
+    width = w,
+    height = hgt,
+    style = "minimal",
+    border = "rounded",
+    title = title or " tool · full payload ",
+    title_pos = "center",
+    -- chat 主窗 z=55、backdrop z=40: 预览必须压在其上, 否则被整个盖住不可见
+    zindex = 120,
+  })
+  vim.wo[win].wrap = false
+  vim.wo[win].signcolumn = "no"
+  local function close()
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+  end
+  vim.keymap.set("n", "q", close, { buffer = b, nowait = true })
+  vim.keymap.set("n", "<Esc>", close, { buffer = b, nowait = true })
+end
+
 --- Preview all: pending list + first file; cycle with ]f/[f.
 function M.preview_all()
   M.open(1, { list = true })
 end
 
 --- Silent-write all touched buffers (keep queue for preview).
+--- Never writes disk-source entries (bash already wrote them), nor buffers
+--- the user has typed into since the agent's edit.
 function M.write_pending()
   if not config.opts.write_on_accept then
     return
   end
   for _, t in ipairs(session.touched()) do
-    if t.buf and vim.api.nvim_buf_is_valid(t.buf) and vim.bo[t.buf].buftype == "" then
-      pcall(vim.api.nvim_buf_call, t.buf, function()
-        vim.cmd("silent! write")
-      end)
+    if t.source ~= "disk"
+      and t.buf and vim.api.nvim_buf_is_valid(t.buf)
+      and vim.bo[t.buf].buftype == "" then
+      local cur = vim.api.nvim_buf_get_lines(t.buf, 0, -1, false)
+      if not t.after or lines_eq(cur, t.after) then
+        pcall(vim.api.nvim_buf_call, t.buf, function()
+          vim.cmd("silent! write")
+        end)
+      end
     end
   end
 end
@@ -379,7 +586,17 @@ function M.accept()
     return false
   end
   local t = touched[file_idx]
-  if config.opts.write_on_accept then
+  if t.source == "disk" then
+    -- The command already wrote the disk; nothing to save. Only clear the
+    -- modified flag when the buffer mirrors that disk content (never touch
+    -- a buffer holding the user's unsaved work).
+    if t.buf and vim.api.nvim_buf_is_valid(t.buf) and vim.bo[t.buf].buftype == "" then
+      local cur = vim.api.nvim_buf_get_lines(t.buf, 0, -1, false)
+      if lines_eq(cur, t.after or {}) then
+        sync_modified(t.buf, t.path)
+      end
+    end
+  elseif config.opts.write_on_accept then
     pcall(vim.api.nvim_buf_call, t.buf, function()
       vim.cmd("silent! write")
     end)
@@ -400,8 +617,25 @@ function M.reject()
     return false
   end
   local t = touched[file_idx]
-  vim.api.nvim_buf_set_lines(t.buf, 0, -1, false, t.before)
-  vim.bo[t.buf].modified = false
+  if t.source == "disk" then
+    -- Undo the disk write itself; the user's buffer is only reloaded when it
+    -- was mirroring the command's output (never when it holds local edits).
+    apply_disk_state(t)
+  else
+    -- Buffer-side edit: revert the buffer — unless the user typed since the
+    -- agent's edit, in which case a full-file rollback would eat their work.
+    local cur = vim.api.nvim_buf_get_lines(t.buf, 0, -1, false)
+    if t.after and not lines_eq(cur, t.after) then
+      vim.notify(
+        "pi: " .. t.rel .. " 在 agent 编辑后又有新的改动（可能是你打的字），未自动回滚；"
+          .. "可用 [h/]h 按 hunk 拒绝，或手动处理后忽略",
+        vim.log.levels.WARN
+      )
+      return false
+    end
+    vim.api.nvim_buf_set_lines(t.buf, 0, -1, false, t.before)
+    sync_modified(t.buf, t.path)
+  end
   session.remove_touched(file_idx)
   vim.notify("Rejected " .. t.rel, vim.log.levels.WARN)
   if #session.touched() == 0 then
@@ -425,6 +659,13 @@ function M.reject_all()
   while #session.touched() > 0 do
     file_idx = 1
     if not M.reject() then
+      local left = #session.touched()
+      if left > 0 then
+        vim.notify(
+          "pi: reject 停下——" .. left .. " 个文件 buffer 有新改动，需手动处理（[h/]h 可按 hunk 拒绝）",
+          vim.log.levels.WARN
+        )
+      end
       break
     end
   end
@@ -523,6 +764,10 @@ function M.reject_hunk()
       table.remove(new_after)
     end
   end
+  -- Disk-source entries revert the disk too, but only when the pane is a
+  -- faithful copy of the command output (scratch pane or in-sync buffer);
+  -- a pane with the user's typing is never a write source.
+  local pane_faithful = lines_eq(after, t.after or {})
   vim.api.nvim_buf_set_lines(t.buf, 0, -1, false, new_after)
   -- if file matches before entirely, drop from pending
   local same = true
@@ -535,6 +780,16 @@ function M.reject_hunk()
         same = false
         break
       end
+    end
+  end
+  if t.source == "disk" then
+    if pane_faithful then
+      apply_disk_state(t, same and final or new_after)
+    else
+      vim.notify(
+        "pi: " .. t.rel .. " 预览里有新改动，hunk 拒绝只改了预览，磁盘保留命令版本",
+        vim.log.levels.WARN
+      )
     end
   end
   if same then

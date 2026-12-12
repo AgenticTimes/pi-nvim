@@ -24,6 +24,9 @@ local primary_id ---@type integer|nil
 local maximized_id ---@type integer|nil solo float; nil = tiled multi-slot
 local next_id = 1
 local visible = false
+-- User explicitly hid the UI (toggle_visible/hide). Subagent spawns must
+-- not force it back open; only show()/user action clears this.
+local hidden_by_user = false
 
 --- Gap between float *content* boxes. Must be ≥2 so each pane's border sits on
 --- its own cells (gap=1 shares one row/col → titles wipe neighbors → looks 错位).
@@ -676,13 +679,23 @@ end
 
 local function refresh_slot_title(slot)
   if slot.win and vim.api.nvim_win_is_valid(slot.win) then
+    local title = title_for(slot)
+    -- set_config per streaming event re-configures the float dozens of times
+    -- per second (spinner glyph + activity change) — skip identical titles.
+    if slot._title == title then
+      return false
+    end
     -- Only title — re-setting border repaints shared gutter neighbors wrongly.
     pcall(vim.api.nvim_win_set_config, slot.win, {
-      title = title_for(slot),
+      title = title,
       title_pos = "center",
     })
+    slot._title = title
+    return true
   end
+  return false
 end
+M.refresh_slot_title = refresh_slot_title
 
 --- Re-apply ○ #N titles on every visible slot (used when ui.refresh_title would
 --- otherwise stomp them with the singleton "pi chat" title).
@@ -714,12 +727,25 @@ function M.on_primary_event(ev)
     return
   end
   apply_activity(p, ev)
+  local prev = p.status
   if ev.type == "agent_start" or ev.type == "turn_start" or ev.type == "message_update" or ev.type == "tool_execution_start" then
     if p.status ~= "busy" then
       p.status = "busy"
     end
   elseif ev.type == "agent_end" or ev.type == "agent_settled" then
     p.status = "idle"
+  end
+  if prev == "busy" and p.status == "idle" and hidden_by_user then
+    -- Response finished while the UI is hidden: tell the user so they can
+    -- toggle back. soft_notify is silent with cmdheight=0 — plain notify.
+    local key = "<leader>ai"
+    pcall(function()
+      local k = require("pi.config").opts.keys or {}
+      if k.toggle then
+        key = k.toggle
+      end
+    end)
+    pcall(vim.notify, string.format("pi: response finished · %s to view", key), vim.log.levels.INFO)
   end
   unpark_if_busy(p)
   refresh_slot_title(p)
@@ -774,12 +800,7 @@ local function map_slot_keys(slot)
     M.set_primary(slot.id)
     require("pi.render").toggle_fold_kind(slot.chat_buf, "thinking")
   end
-  -- ftc (historic) + ftt (fold tool) + ftk (fold thinking). Also ,tc/,tk via
-  -- localleader so `f` find-char cannot steal the chord.
-  for _, lhs in ipairs({ "ftc", "ftt" }) do
-    vim.keymap.set("n", lhs, fold_tools, vim.tbl_extend("force", opts, { desc = "pi: fold/unfold toolcalls" }))
-  end
-  vim.keymap.set("n", "ftk", fold_think, vim.tbl_extend("force", opts, { desc = "pi: fold/unfold thinking" }))
+  -- fold tool/thinking via localleader (,tc/,tk) — <C-r> floats the payload.
   vim.keymap.set("n", "<localleader>tc", fold_tools, vim.tbl_extend("force", opts, { desc = "pi: fold/unfold toolcalls" }))
   vim.keymap.set("n", "<localleader>tk", fold_think, vim.tbl_extend("force", opts, { desc = "pi: fold/unfold thinking" }))
   vim.keymap.set("n", "q", function()
@@ -1241,12 +1262,24 @@ function M.create_viewer(opts)
       p.win = require("pi.ui").chat_win()
     end
     pcall(M.apply_layout)
-  else
-    -- Open multi-slot UI so the viewer is visible
+  elseif not hidden_by_user then
+    -- Auto-summon: UI never opened — open it so the viewer is visible.
     pcall(function()
       visible = true
       M.show()
     end)
+  else
+    -- User hid the UI (e.g. <leader>ai while a response streams): keep it
+    -- hidden; the viewer surfaces on the next toggle. Plain vim.notify, not
+    -- soft_notify — cmdheight=0 setups make soft_notify silent.
+    local key = "<leader>ai"
+    pcall(function()
+      local k = require("pi.config").opts.keys or {}
+      if k.toggle then
+        key = k.toggle
+      end
+    end)
+    pcall(vim.notify, string.format("pi: subagent %s spawned (UI hidden · %s to view)", label, key), vim.log.levels.INFO)
   end
   require("pi.notify").soft_notify(string.format("subagent #%d · %s", id, label), vim.log.levels.INFO)
   return slot
@@ -1712,6 +1745,9 @@ function M.apply_layout()
         slot.win = vim.api.nvim_open_win(slot.chat_buf, focused, cfg)
       end
       configure_win(slot.win, slot, focused)
+      -- apply_layout just painted cfg.title — keep the refresh cache in sync
+      -- so the next per-event refresh can skip a redundant set_config.
+      slot._title = cfg.title
       if focused then
         ui.adopt_chat_win(slot.win, slot.chat_buf)
         pcall(function()
@@ -1805,6 +1841,7 @@ function M.toggle_idle()
 end
 
 function M.show()
+  hidden_by_user = false
   M.ensure_default()
   require("pi.runtime").ensure_started()
   local p = M.primary()
@@ -1829,6 +1866,7 @@ function M.show()
 end
 
 function M.hide()
+  hidden_by_user = true
   -- Close every slot float, including the default slot (it may be a satellite
   -- after <leader>w{n} promoted another slot to master).
   for _, slot in ipairs(slots) do
@@ -1872,6 +1910,7 @@ function M._reset_for_test()
   maximized_id = nil
   next_id = 1
   visible = false
+  hidden_by_user = false
 end
 
 return M

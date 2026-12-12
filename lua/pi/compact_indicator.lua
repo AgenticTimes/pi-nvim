@@ -45,9 +45,8 @@ function M.update(opts)
   local hl = "PiCompactFloat"
   if compacting then
     text = " C… "
-  elseif auto == true then
-    text = " AC "
   else
+    -- auto-compaction 徽标(AC)已移除: 用户不需要常驻右上角指示
     close()
     return
   end

@@ -45,7 +45,7 @@ render.on_event(b, {
 })
 local done_chrome = chrome_top(b)
 h.assert_truthy(done_chrome:find("echo hi", 1, true), "command on chrome after end: " .. done_chrome)
-h.assert_false(done_chrome:find("ftt to expand", 1, true), "not folded until agent_end: " .. done_chrome)
+h.assert_false(done_chrome:find("<C-r> full", 1, true), "not folded until agent_end: " .. done_chrome)
 h.assert_truthy(done_chrome:find("✓", 1, true), "success mark on chrome: " .. done_chrome)
 
 render.on_event(b, { type = "agent_end" })
@@ -61,7 +61,7 @@ for _, m in ipairs(h.box_marks(b, h.last_box_ns(b))) do
     end
   end
 end
-h.assert_truthy(top:find("ftt to expand", 1, true), "folded on agent_end (chrome): " .. top)
+h.assert_truthy(top:find("<C-r> full", 1, true), "folded on agent_end (chrome): " .. top)
 -- multi-arg body beyond the first preview line stays hidden (N/A for one-liners)
 
 -- error stays expanded through agent_end
@@ -104,11 +104,11 @@ for _, m in ipairs(h.box_marks(b)) do
     for _, chunk in ipairs(d.virt_lines[1] or {}) do
       s = s .. (chunk[1] or "")
     end
-    if s:find("ftk", 1, true) then
+    if s:find("<C-r> full", 1, true) then
       think_top = s
     end
   end
 end
-h.assert_truthy(think_top:find("ftk to expand", 1, true), "thinking auto-folded on agent_end: " .. think_top)
+h.assert_truthy(think_top:find("<C-r> full", 1, true), "thinking auto-folded on agent_end: " .. think_top)
 
 print("OK auto_fold_test")

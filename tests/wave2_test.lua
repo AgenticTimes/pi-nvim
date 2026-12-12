@@ -22,6 +22,10 @@ package.loaded["pi.ui"] = {
   chat_buf = function()
     return nil
   end,
+  with_picker = function(fn)
+    local done = function() end
+    return fn(done)
+  end,
 }
 package.loaded["pi.host_tools"] = { handle_ui_request = function() end }
 package.loaded["pi.review"] = { auto_show = function() end }

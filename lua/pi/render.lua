@@ -35,20 +35,36 @@ local is_md_table_row = Rtext.is_md_table_row
 local split_md_cells = Rtext.split_md_cells
 local is_md_sep_row = Rtext.is_md_sep_row
 local align_md_table = Rtext.align_md_table
+local merge_md_fragments = Rtext.merge_md_fragments
 local collapse_tool_lines = Rtools.collapse_tool_lines
 local collapse_thinking_lines = Rtools.collapse_thinking_lines
 local is_buffer_edit = Rtools.is_buffer_edit
 local edit_diff_lines = Rtools.edit_diff_lines
 local Wpaths = require("pi.render.write_paths")
 
--- pending tools by toolCallId → { name, detail, line }
-local pending = {}
--- last compact tool summary for collapse: { name, detail, count, line_idx }
-local last_tool = nil
-local streaming_assistant = false
-local streaming_thinking = false
---- After a streamed "\n", the next delta starts a new buffer line (do not merge).
-local stream_at_bol = false
+--- Per-buffer streaming/render-session state. Two slot windows can stream
+--- at once; these used to be module-level singletons and the second stream
+--- silently stole the first one's handles/flags (its box borders vanished).
+local streams = {} ---@type table<integer, table>
+local function S(buf)
+  local st = streams[buf]
+  if not st then
+    st = {
+      pending = {}, ---@type table<string, table> toolCallId → { name, detail, line }
+      last_tool = nil, ---@type table|nil { name, detail, count, line_idx }
+      assistant = false, ---@type boolean streaming assistant box open
+      thinking = false, ---@type boolean streaming thinking box open
+      at_bol = false, ---@type boolean after a streamed "\n": next delta starts a new line
+      in_you_body = false,
+      in_thinking_body = false,
+      tool_box = nil,
+      think_box = nil,
+      asst_box = nil,
+    }
+    streams[buf] = st
+  end
+  return st
+end
 --- First body row of a freshly opened think/answer box is a chrome placeholder;
 --- the next text delta fills it instead of appending a second blank line.
 local stream_prime_row = false
@@ -70,8 +86,6 @@ local transcript_skip_record = false
 local OLDER_MARK = "↑ 更早的对话 · 滚到顶或 gg 加载"
 --- Text-level decoration (thinking gray text, error red, legacy you bar)
 local role_ns = vim.api.nvim_create_namespace("pi_role")
-local in_you_body = false
-local in_thinking_body = false
 
 --- One box shape+palette per role so user / tool / thinking are told apart at a glance
 local STYLES = {
@@ -140,10 +154,7 @@ local STYLES = {
 
 --- bufnr → { { buf, ns, start0, end0, style }, ... } end0 exclusive
 local bubbles = {}
---- boxes still being streamed: { buf, box }
-local tool_box = nil
-local think_box = nil
-local asst_box = nil
+--- boxes still being streamed: { buf, box } — per-buffer via S(buf)
 local box_seq = 0
 local bubble_resize_autocmd ---@type integer|nil
 --- Forward decl: assigned after apply_box_expand (used by append_thinking / tool end).
@@ -183,11 +194,6 @@ local function style_chrome(style)
   return bar_w, side_w
 end
 
---- Text-area width of the last window the chat was painted in. Blocks are also
---- rendered into scratch buffers (history paging) where there is no window to
---- measure, and the chat window can be much narrower than the screen (todo
---- sidebar), so remember the real width instead of guessing from `columns`.
-local last_avail = nil
 --- Optional win override for hydrate/reflow right after float set_config
 --- (win_findbuf can briefly miss the resized float).
 local pinned_avail_win ---@type integer|nil
@@ -218,11 +224,15 @@ local function bubble_avail(buf)
     local off = (info and info.textoff) or 0
     -- prefer textoff; if it reports 0, only subtract a *fixed* yes:N gutter
     avail = width - (off > 0 and off or fixed_signcol_width(win))
-    last_avail = avail
+    -- Text-area width of the last window *this chat* was painted in. Per-buffer:
+    -- a second slot's repaint must not feed its (different) window width into
+    -- this buffer's window-less writes — that stretched lines past the right
+    -- edge and clipped the box border away.
+    S(buf).avail = avail
   else
     -- no window here (scratch buffer, or the chat is closed): reuse the width the
     -- chat window had, and stay narrower than the screen when we never saw one
-    avail = last_avail or (vim.o.columns - 4)
+    avail = S(buf).avail or (vim.o.columns - 4)
   end
   return avail
 end
@@ -238,7 +248,10 @@ local function bubble_inner_width(buf, style)
 end
 
 --- Realign the contiguous markdown table ending at `end0` (0-based exclusive).
-local function realign_md_table_at(buf, end0, pad)
+--- 碎片宽容版：glm 等流式模型常把单元格撕成多行（`| 项 |` 后跟无首管道
+--- 的 `内容 |`），扫描时把含 `|` 的碎片行一并入块，merge 后再对齐。
+--- `width`（可选）为表格总宽预算，超宽列被压到 cap 并截断加 `…`。
+local function realign_md_table_at(buf, end0, pad, width)
   pad = pad or ""
   local pad_w = disp_w(pad)
   local n = vim.api.nvim_buf_line_count(buf)
@@ -257,7 +270,13 @@ local function realign_md_table_at(buf, end0, pad)
   local start0 = end0 - 1
   while start0 >= 0 do
     local line = vim.api.nvim_buf_get_lines(buf, start0, start0 + 1, false)[1] or ""
-    if not is_md_table_row(line) then
+    local t = vim.trim(line)
+    if t == "" then
+      break
+    end
+    -- 完整表格行，或含管道的碎片行（`内容 |` / `| ----`）都入块；
+    -- 普通文本（无管道）断块。
+    if not (is_md_table_row(line) or t:find("|", 1, true)) then
       break
     end
     start0 = start0 - 1
@@ -268,7 +287,6 @@ local function realign_md_table_at(buf, end0, pad)
   end
   local raw = vim.api.nvim_buf_get_lines(buf, start0, end0, false)
   local stripped = {}
-  local has_sep = false
   for _, line in ipairs(raw) do
     local body = line
     if pad_w > 0 and #pad > 0 and line:sub(1, #pad) == pad then
@@ -277,14 +295,20 @@ local function realign_md_table_at(buf, end0, pad)
       body = vim.trim(line)
     end
     stripped[#stripped + 1] = body
-    if is_md_sep_row(split_md_cells(body)) then
+  end
+  -- 先归并碎片（撕裂的单元格 / 分隔行拼回完整行），再判 sep、对齐。
+  local merged = merge_md_fragments(stripped)
+  local has_sep = false
+  for _, line in ipairs(merged) do
+    if is_md_sep_row(split_md_cells(line)) then
       has_sep = true
+      break
     end
   end
   if not has_sep then
     return
   end
-  local aligned = align_md_table(stripped)
+  local aligned = align_md_table(merged, width)
   local out = {}
   for _, line in ipairs(aligned) do
     out[#out + 1] = pad .. line
@@ -304,12 +328,12 @@ local function push_bubble(buf, b)
 end
 
 --- Top rule with the role label tucked into its left corner:
---- `▌╭─ user ───────╮` / `▏╭┄ thinking ┄ ftk ┄╮` / `▌┌─ toolcall ── ftc ─┐`
+--- `▌╭─ user ───────╮` / `▏╭┄ thinking ┄ <C-r> full ┄╮` / `▌┌─ toolcall ── <C-r> full ─┐`
 --- Left bar is virt_text (same column as the box), not signcolumn — signs sit
 --- outside the text area and made `▌` stick out past `┌`/`└`.
 --- Horizontal fill uses display width so ambiwidth=double / CJK does not blow
 --- past the window and leave the right corner unclosed.
----@param fold_hint string|nil e.g. "ftc" / "ftk" shown on the right of the top rule
+---@param fold_hint string|nil e.g. "<C-r> full" shown on the right of the top rule
 local function top_rule(style, inner, fold_hint)
   local chunks = {}
   if style.bar and style.bar ~= "" then
@@ -330,16 +354,8 @@ local function top_rule(style, inner, fold_hint)
   if used >= inner then
     -- Prefer keeping the fold hint over the role label when the pane is narrow
     local short_hint = hint
-    if fold_hint and fold_hint:find("fold", 1, true) then
-      short_hint = " ftt "
-      if style.bar_hl == "PiThinkBar" then
-        short_hint = " ftk "
-      end
-    elseif fold_hint and fold_hint:find("expand", 1, true) then
-      short_hint = " ftt "
-      if style.bar_hl == "PiThinkBar" then
-        short_hint = " ftk "
-      end
+    if fold_hint and fold_hint ~= "" then
+      short_hint = " <C-r> "
     end
     used = disp_w(head .. label .. mid .. short_hint)
     if used < inner then
@@ -446,17 +462,17 @@ local function fold_hint_for(b)
     return "<C-r> full diff"
   end
   if b.style.bar_hl == "PiToolBar" then
-    -- Default is expanded; nil counts as expanded
+    -- 折叠态：右栏提示 <C-r> 浮窗看全文；展开态干净（收回用 <localleader>tc）。
     if b.tool_expanded == false then
-      return "ftt to expand"
+      return "<C-r> full"
     end
-    return "ftt to fold"
+    return nil
   end
   if b.style.bar_hl == "PiThinkBar" then
     if b.fold_expanded == false then
-      return "ftk to expand"
+      return "<C-r> full"
     end
-    return "ftk to fold"
+    return nil
   end
   return nil
 end
@@ -483,16 +499,16 @@ local function paint_box(b)
   end
 end
 
-local function close_tool_batch()
-  tool_box = nil
+local function close_tool_batch(buf)
+  S(buf).tool_box = nil
 end
 
-local function close_thinking_box()
-  think_box = nil
+local function close_thinking_box(buf)
+  S(buf).think_box = nil
 end
 
-local function close_assistant_box()
-  asst_box = nil
+local function close_assistant_box(buf)
+  S(buf).asst_box = nil
 end
 
 local function is_assistant_style(style)
@@ -530,6 +546,28 @@ end
 
 local function auto_fold_enabled()
   return require("pi.config").opts.auto_fold ~= false
+end
+
+local function markdown_preview_enabled()
+  return require("pi.config").opts.markdown_preview ~= false
+end
+
+--- Flip in-chat markdown preview (render-markdown.nvim) for one chat buffer.
+--- agent_end turns it on so the finished answer reads as rendered markdown;
+--- agent_start and buffer setup turn it off so streaming repaints and box
+--- chrome never fight the renderer. No-op when the option is off, the plugin
+--- is missing, or pi-chat is not in its file_types (buffer not attached):
+--- set_buf on an unattached buffer is a no-op in render-markdown.
+local function chat_preview(buf, on)
+  if not markdown_preview_enabled() then
+    return
+  end
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  pcall(function()
+    require("render-markdown.core.manager").set_buf(buf, on)
+  end)
 end
 
 --- How many final-answer boxes already exist in this buffer (chronological).
@@ -700,18 +738,18 @@ local function note_tool_lines(buf, first1, last1)
     return
   end
   last1 = last1 or first1
-  close_thinking_box()
-  close_assistant_box()
+  close_thinking_box(buf)
+  close_assistant_box(buf)
   local s0, e0 = first1 - 1, last1
 
-  -- Prefer the active tool_box when it owns this start.
-  if tool_box and tool_box.buf == buf and tool_box.box and tool_box.box.start0 == s0 then
-    tool_box.box.end0 = e0
-    paint_box(tool_box.box)
+  -- Prefer the active S(buf).tool_box when it owns this start.
+  if S(buf).tool_box and S(buf).tool_box.buf == buf and S(buf).tool_box.box and S(buf).tool_box.box.start0 == s0 then
+    S(buf).tool_box.box.end0 = e0
+    paint_box(S(buf).tool_box.box)
     return
   end
-  if tool_box and tool_box.buf == buf then
-    local b = tool_box.box
+  if S(buf).tool_box and S(buf).tool_box.buf == buf then
+    local b = S(buf).tool_box.box
     if b and s0 >= b.start0 and e0 <= b.end0 then
       paint_box(b)
       return
@@ -723,17 +761,17 @@ local function note_tool_lines(buf, first1, last1)
     end
   end
 
-  -- Reuse registry entry at this start (×N merge clears tool_box after remove_live).
+  -- Reuse registry entry at this start (×N merge clears S(buf).tool_box after remove_live).
   local existing = find_tool_box_at(buf, s0)
   if existing then
     existing.end0 = e0
-    tool_box = { buf = buf, box = existing }
+    S(buf).tool_box = { buf = buf, box = existing }
     paint_box(existing)
     return
   end
 
-  close_tool_batch()
-  tool_box = { buf = buf, box = commit_box(buf, STYLES.tool, s0, e0) }
+  close_tool_batch(buf)
+  S(buf).tool_box = { buf = buf, box = commit_box(buf, STYLES.tool, s0, e0) }
 end
 
 --- Drop tool bubbles that no longer cover any lines or duplicate another tool's start.
@@ -749,8 +787,8 @@ local function prune_tool_boxes(buf)
       if b.end0 <= b.start0 or seen[b.start0] then
         pcall(vim.api.nvim_buf_clear_namespace, buf, b.ns, 0, -1)
         table.remove(list, i)
-        if tool_box and tool_box.box == b then
-          tool_box = nil
+        if S(buf).tool_box and S(buf).tool_box.box == b then
+          S(buf).tool_box = nil
         end
       else
         seen[b.start0] = true
@@ -782,36 +820,36 @@ local function decorate_line(buf, lnum0, line)
   end
   -- legacy hydrated headers (old sessions)
   if line:match("^### you") then
-    in_you_body = true
-    in_thinking_body = false
+    S(buf).in_you_body = true
+    S(buf).in_thinking_body = false
     return
   end
   if line:match("^### assistant") or line:match("^— agent") or line:match("^### error") then
-    in_you_body = false
-    in_thinking_body = false
+    S(buf).in_you_body = false
+    S(buf).in_thinking_body = false
     return
   end
   if line:match("^### thinking") then
-    in_you_body = false
-    in_thinking_body = true
+    S(buf).in_you_body = false
+    S(buf).in_thinking_body = true
     return
   end
   if line:match("^# pi chat") or line:match("^⚙") then
-    in_you_body = false
-    in_thinking_body = false
+    S(buf).in_you_body = false
+    S(buf).in_thinking_body = false
     return
   end
   if not line:match("%S") then
     return
   end
-  if in_you_body then
+  if S(buf).in_you_body then
     -- legacy ### you rows: bar as inline virt_text (same column as boxed chrome)
     pcall(vim.api.nvim_buf_set_extmark, buf, role_ns, lnum0, 0, {
       virt_text = { { "▌", "PiYouBar" } },
       virt_text_pos = "inline",
       priority = 10,
     })
-  elseif in_thinking_body then
+  elseif S(buf).in_thinking_body then
     pcall(vim.api.nvim_buf_set_extmark, buf, role_ns, lnum0, 0, {
       end_col = #line,
       hl_group = "PiThinking",
@@ -847,9 +885,10 @@ function M.setup(buf)
   vim.bo[buf].filetype = "pi-chat"
   pcall(vim.treesitter.language.register, "markdown", "pi-chat")
   pcall(vim.treesitter.start, buf, "markdown")
-  pcall(function()
-    require("render-markdown").buf_disable(buf)
-  end)
+  -- Start with preview off; agent_end re-enables per buffer (chat_preview).
+  -- (Old code called the public buf_disable, which targets the *current*
+  -- buffer — wrong target when the chat is hidden during setup.)
+  chat_preview(buf, false)
   vim.bo[buf].swapfile = false
   vim.bo[buf].modifiable = false
   vim.bo[buf].readonly = true
@@ -989,18 +1028,12 @@ end
 --- re-seed the buffer with the "# pi chat" header. Also drops the history
 --- cursor so a fresh session does not continue an old transcript.
 function M.reset(buf)
-  pending = {}
-  last_tool = nil
-  streaming_assistant = false
-  streaming_thinking = false
+  if buf then
+    streams[buf] = nil
+  end
   follow_scheduled = false
   stick_bottom = true
   suppress_until = 0
-  in_you_body = false
-  in_thinking_body = false
-  tool_box = nil
-  think_box = nil
-  asst_box = nil
   if buf then
     history_by_buf[buf] = nil
     transcript_by_buf[buf] = nil
@@ -1290,7 +1323,7 @@ function M.append(buf, line)
     start0 = write_before_pad(buf, lines)
   end)
   decorate_appended(buf, start0, lines)
-  last_tool = nil
+  S(buf).last_tool = nil
   schedule_follow(buf)
 end
 
@@ -1318,11 +1351,18 @@ function M.append_user(buf, text)
   end
   push_transcript(buf, "user", text)
   -- separator outside the bubble; commit_box owns chrome
-  in_you_body = false
-  in_thinking_body = false
-  close_tool_batch()
-  close_thinking_box()
-  close_assistant_box()
+  S(buf).in_you_body = false
+  S(buf).in_thinking_body = false
+  -- Steer / follow-up mid-stream: the boxes close below, but the stream flags
+  -- must drop too — otherwise the next delta early-returns in ensure_*_header
+  -- (flag still true) with a nil box handle and renders WITHOUT any box chrome
+  -- (the “虚框消失” bug: post-steer output had no dashed/bordered box).
+  S(buf).assistant = false
+  S(buf).thinking = false
+  S(buf).at_bol = true
+  close_tool_batch(buf)
+  close_thinking_box(buf)
+  close_assistant_box(buf)
   M.append(buf, "")
   -- next write lands at content_end0 (pad is not part of the bubble)
   local start0 = content_end0(buf)
@@ -1338,17 +1378,17 @@ function M.append_thinking(buf, text)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
-  in_you_body = false
-  in_thinking_body = true
-  close_tool_batch()
-  close_thinking_box()
-  close_assistant_box()
+  S(buf).in_you_body = false
+  S(buf).in_thinking_body = true
+  close_tool_batch(buf)
+  close_thinking_box(buf)
+  close_assistant_box(buf)
   M.append(buf, "")
   local start0 = content_end0(buf)
   for line in (tostring(text) .. "\n"):gmatch("(.-)\n") do
     append_wrapped_line(buf, line, STYLES.thinking)
   end
-  in_thinking_body = false
+  S(buf).in_thinking_body = false
   local b = commit_box(buf, STYLES.thinking, start0, content_end0(buf))
   attach_thinking_fold(buf, b)
   maybe_auto_collapse(buf, b)
@@ -1360,10 +1400,10 @@ end
 
 --- Stash the full/collapsed tool payload on the current tool box so
 --- toggle_tool_at_cursor can expand/collapse it without re-asking the client.
-local function attach_tool_payload(buf, full, expanded, has_err)
-  local b = tool_box and tool_box.buf == buf and tool_box.box or nil
+local function attach_tool_payload(buf, full, expanded, has_err, result)
+  local b = S(buf).tool_box and S(buf).tool_box.buf == buf and S(buf).tool_box.box or nil
   if not b then
-    -- Multi-slot / hydrate: tool_box may point at another buffer — use the
+    -- Multi-slot / hydrate: S(buf).tool_box may point at another buffer — use the
     -- latest tool-styled bubble on this buf instead.
     local list = bubbles[buf] or {}
     for i = #list, 1, -1 do
@@ -1380,6 +1420,7 @@ local function attach_tool_payload(buf, full, expanded, has_err)
   b.tool_full = full
   b.tool_expanded = expanded and true or false
   b.tool_has_err = has_err and true or false
+  b.tool_result = result
 end
 
 --- Text out of a tool_execution_end result payload
@@ -1418,8 +1459,8 @@ local function tool_block(buf, name, args, ok, count, err)
 end
 
 local function append_tool_lines(buf, lines)
-  -- M.append clears last_tool (non-tool content breaks ×N); keep it across tool rows.
-  local saved = last_tool
+  -- M.append clears S(buf).last_tool (non-tool content breaks ×N); keep it across tool rows.
+  local saved = S(buf).last_tool
   local first = last_content_line(buf) + 1
   -- One follow after the whole block — per-line schedule_follow makes topline thrash.
   local prev_suspend = suspend_follow
@@ -1428,7 +1469,7 @@ local function append_tool_lines(buf, lines)
     M.append(buf, l)
   end
   suspend_follow = prev_suspend
-  last_tool = saved
+  S(buf).last_tool = saved
   note_tool_lines(buf, first, last_content_line(buf))
   schedule_follow(buf)
   return first
@@ -1461,8 +1502,8 @@ local function remove_live_tool_lines(buf, start_line, n)
     if b.start0 >= s0 and b.end0 <= e0 then
       pcall(vim.api.nvim_buf_clear_namespace, buf, b.ns, 0, -1)
       table.remove(list, i)
-      if tool_box and tool_box.box == b then
-        tool_box = nil
+      if S(buf).tool_box and S(buf).tool_box.box == b then
+        S(buf).tool_box = nil
       end
     end
   end
@@ -1475,30 +1516,33 @@ local function remove_live_tool_lines(buf, start_line, n)
       b.end0 = b.end0 - n
     end
   end
-  if think_box and think_box.buf == buf and think_box.box and think_box.box.start0 >= e0 then
-    think_box.box.start0 = think_box.box.start0 - n
-    think_box.box.end0 = think_box.box.end0 - n
+  if S(buf).think_box and S(buf).think_box.buf == buf and S(buf).think_box.box and S(buf).think_box.box.start0 >= e0 then
+    S(buf).think_box.box.start0 = S(buf).think_box.box.start0 - n
+    S(buf).think_box.box.end0 = S(buf).think_box.box.end0 - n
   end
-  if asst_box and asst_box.buf == buf and asst_box.box.start0 >= e0 then
-    asst_box.box.start0 = asst_box.box.start0 - n
-    asst_box.box.end0 = asst_box.box.end0 - n
+  if S(buf).asst_box and S(buf).asst_box.buf == buf and S(buf).asst_box.box.start0 >= e0 then
+    S(buf).asst_box.box.start0 = S(buf).asst_box.box.start0 - n
+    S(buf).asst_box.box.end0 = S(buf).asst_box.box.end0 - n
   end
-  if last_tool and last_tool.start_line then
-    if last_tool.start_line > start_line then
-      last_tool.start_line = last_tool.start_line - n
-    elseif last_tool.start_line == start_line then
-      last_tool = nil
+  if S(buf).last_tool and S(buf).last_tool.start_line then
+    if S(buf).last_tool.start_line > start_line then
+      S(buf).last_tool.start_line = S(buf).last_tool.start_line - n
+    elseif S(buf).last_tool.start_line == start_line then
+      S(buf).last_tool = nil
     end
   end
 end
 
 --- Put a one-line tool summary in the top-rule label (bash / subagent / read…).
-local function apply_tool_chrome(buf, name, args, ok, count)
+local function apply_tool_chrome(buf, name, args, ok, count, dur)
   local label = Rtools.chrome_label(name, args, ok, count)
   if not label or label == "" then
     return
   end
-  local b = tool_box and tool_box.buf == buf and tool_box.box or nil
+  if dur and dur >= 0.05 then
+    label = label .. (" · %.1fs"):format(dur)
+  end
+  local b = S(buf).tool_box and S(buf).tool_box.buf == buf and S(buf).tool_box.box or nil
   if not b then
     local list = bubbles[buf] or {}
     for i = #list, 1, -1 do
@@ -1513,8 +1557,8 @@ local function apply_tool_chrome(buf, name, args, ok, count)
     return
   end
   local s = vim.tbl_extend("force", {}, b.style or STYLES.tool)
-  if vim.fn.strdisplaywidth(label) > 48 then
-    label = vim.fn.strcharpart(label, 0, 47) .. "…"
+  if vim.fn.strdisplaywidth(label) > 64 then
+    label = vim.fn.strcharpart(label, 0, 63) .. "…"
   end
   s.label = label
   b.style = s
@@ -1523,11 +1567,11 @@ local function apply_tool_chrome(buf, name, args, ok, count)
 end
 
 --- Put "write|edit · path" in the top-rule label and mark box for <C-r> hint.
-local function apply_edit_chrome(buf, rel, name, args, ok, count)
+local function apply_edit_chrome(buf, rel, name, args, ok, count, dur)
   if not rel or rel == "" then
     return
   end
-  local b = tool_box and tool_box.buf == buf and tool_box.box or nil
+  local b = S(buf).tool_box and S(buf).tool_box.buf == buf and S(buf).tool_box.box or nil
   if not b then
     local list = bubbles[buf] or {}
     for i = #list, 1, -1 do
@@ -1552,8 +1596,11 @@ local function apply_edit_chrome(buf, rel, name, args, ok, count)
   if count and count > 1 then
     label = label .. string.format(" ×%d", count)
   end
-  if vim.fn.strdisplaywidth(label) > 48 then
-    label = vim.fn.strcharpart(label, 0, 47) .. "…"
+  if dur and dur >= 0.05 then
+    label = label .. (" · %.1fs"):format(dur)
+  end
+  if vim.fn.strdisplaywidth(label) > 64 then
+    label = vim.fn.strcharpart(label, 0, 63) .. "…"
   end
   s.label = label
   b.style = s
@@ -1562,11 +1609,11 @@ end
 
 --- While a tool runs: expanded box with "…" mark (OpenCode-style live).
 local function paint_tool_start(buf, id, name, args)
-  close_thinking_box()
-  close_assistant_box()
+  close_thinking_box(buf)
+  close_assistant_box(buf)
   -- New box each run — do not extend the previous finished tool bubble.
-  close_tool_batch()
-  local meta = pending[id] or {}
+  close_tool_batch(buf)
+  local meta = S(buf).pending[id] or {}
   meta.name = name
   meta.args = args
   -- Keep the earliest snapshot from tool_execution_start (do not re-read after
@@ -1580,7 +1627,7 @@ local function paint_tool_start(buf, id, name, args)
   meta.start_line = first
   meta.n = #full
   meta.live = true
-  pending[id] = meta
+  S(buf).pending[id] = meta
   apply_tool_chrome(buf, name, args, nil)
   -- append_tool_lines already schedule_follow once
 end
@@ -1598,18 +1645,18 @@ local function shift_after_tool_rewrite(buf, old_end0, start0, new_n, delta)
       b.end0 = b.start0 + new_n
     end
   end
-  if think_box and think_box.buf == buf and think_box.box and think_box.box.start0 >= old_end0 then
-    think_box.box.start0 = think_box.box.start0 + delta
-    think_box.box.end0 = think_box.box.end0 + delta
+  if S(buf).think_box and S(buf).think_box.buf == buf and S(buf).think_box.box and S(buf).think_box.box.start0 >= old_end0 then
+    S(buf).think_box.box.start0 = S(buf).think_box.box.start0 + delta
+    S(buf).think_box.box.end0 = S(buf).think_box.box.end0 + delta
   end
-  if asst_box and asst_box.buf == buf and asst_box.box and asst_box.box.start0 >= old_end0 then
-    asst_box.box.start0 = asst_box.box.start0 + delta
-    asst_box.box.end0 = asst_box.box.end0 + delta
+  if S(buf).asst_box and S(buf).asst_box.buf == buf and S(buf).asst_box.box and S(buf).asst_box.box.start0 >= old_end0 then
+    S(buf).asst_box.box.start0 = S(buf).asst_box.box.start0 + delta
+    S(buf).asst_box.box.end0 = S(buf).asst_box.box.end0 + delta
   end
-  if last_tool and last_tool.start_line then
-    local last_start0 = last_tool.start_line - 1
+  if S(buf).last_tool and S(buf).last_tool.start_line then
+    local last_start0 = S(buf).last_tool.start_line - 1
     if last_start0 > start0 then
-      last_tool.start_line = last_tool.start_line + delta
+      S(buf).last_tool.start_line = S(buf).last_tool.start_line + delta
     end
   end
 end
@@ -1664,30 +1711,10 @@ local function maybe_edit_diff_full(full, name, args, ok, has_err, meta)
   if not changed then
     return full, nil
   end
-  -- Register for <C-r> preview (same queue as host edits).
+  -- Register for <C-r> preview (same queue as host edits). Never clobbers
+  -- unsaved user edits: review.register_disk_change guards the reload.
   pcall(function()
-    local host = require("pi.host_tools")
-    local b = host.ensure_buf(changed.path)
-    if b then
-      -- Reload from disk so preview matches what bash wrote.
-      if vim.fn.filereadable(changed.path) == 1 then
-        vim.api.nvim_buf_set_lines(b, 0, -1, false, changed.after)
-      end
-      local row = 1
-      for i = 1, math.max(#changed.before, #changed.after) do
-        if (changed.before[i] or "") ~= (changed.after[i] or "") then
-          row = i
-          break
-        end
-      end
-      require("pi.session").record_edit({
-        path = changed.path,
-        rel = changed.rel,
-        before = changed.before,
-        buf = b,
-        changed_row = row,
-      })
-    end
+    require("pi.review").register_disk_change(changed)
   end)
   return edit_diff_lines(changed.rel, changed.before, changed.after), changed.rel
 end
@@ -1720,7 +1747,7 @@ end
 --- calls into the previous block (×N) so a tool loop does not spam the buffer.
 --- Live start placeholder (if any) is replaced in place (no delete+reappend jitter).
 --- Successful tools stay expanded until agent_end (see auto_collapse_tools).
-local function upsert_tool_end(buf, name, args, ok, err, meta)
+local function upsert_tool_end(buf, name, args, ok, err, meta, result)
   meta = meta or {}
   local has_err = err and err ~= ""
   local full = tool_block(buf, name, args, ok, 1, err)
@@ -1746,41 +1773,41 @@ local function upsert_tool_end(buf, name, args, ok, err, meta)
     -- ×N onto previous finished block: drop live rows, bump previous.
     if
       ok
-      and last_tool
-      and last_tool.ok
-      and last_tool.key == key
-      and last_tool.start_line
-      and last_tool.start_line + last_tool.n - 1 <= line_count(buf)
-      and last_tool.start_line ~= start_line
+      and S(buf).last_tool
+      and S(buf).last_tool.ok
+      and S(buf).last_tool.key == key
+      and S(buf).last_tool.start_line
+      and S(buf).last_tool.start_line + S(buf).last_tool.n - 1 <= line_count(buf)
+      and S(buf).last_tool.start_line ~= start_line
     then
       remove_live_tool_lines(buf, start_line, old_n)
-      last_tool.count = last_tool.count + 1
-      full = tool_block(buf, name, args, ok, last_tool.count, err)
+      S(buf).last_tool.count = S(buf).last_tool.count + 1
+      full = tool_block(buf, name, args, ok, S(buf).last_tool.count, err)
       full, edit_rel = maybe_edit_diff_full(full, name, args, ok, has_err, meta)
       local expanded = want_expanded
       local display = collapse_tool_lines(full, expanded, false)
-      local prev_n = last_tool.n
+      local prev_n = S(buf).last_tool.n
       with_write(buf, function()
-        vim.api.nvim_buf_set_lines(buf, last_tool.start_line - 1, last_tool.start_line - 1 + prev_n, false, display)
+        vim.api.nvim_buf_set_lines(buf, S(buf).last_tool.start_line - 1, S(buf).last_tool.start_line - 1 + prev_n, false, display)
       end)
       local new_n = #display
       local delta = new_n - prev_n
-      last_tool.n = new_n
-      last_tool.full = full
-      last_tool.expanded = expanded
-      -- Rebind tool_box to the kept bubble before note_tool_lines (remove_live
+      S(buf).last_tool.n = new_n
+      S(buf).last_tool.full = full
+      S(buf).last_tool.expanded = expanded
+      -- Rebind S(buf).tool_box to the kept bubble before note_tool_lines (remove_live
       -- cleared it; a naive commit_box would stack a second chrome on the same rows).
-      local kept = find_tool_box_at(buf, last_tool.start_line - 1)
+      local kept = find_tool_box_at(buf, S(buf).last_tool.start_line - 1)
       if kept then
-        tool_box = { buf = buf, box = kept }
+        S(buf).tool_box = { buf = buf, box = kept }
       end
-      note_tool_lines(buf, last_tool.start_line, last_tool.start_line + new_n - 1)
-      attach_tool_payload(buf, full, expanded, false)
-      apply_edit_chrome(buf, edit_rel, name, args, ok, last_tool.count)
+      note_tool_lines(buf, S(buf).last_tool.start_line, S(buf).last_tool.start_line + new_n - 1)
+      attach_tool_payload(buf, full, expanded, false, result)
+      apply_edit_chrome(buf, edit_rel, name, args, ok, S(buf).last_tool.count, meta.dur)
       if not edit_rel then
-        apply_tool_chrome(buf, name, args, ok, last_tool.count)
+        apply_tool_chrome(buf, name, args, ok, S(buf).last_tool.count, meta.dur)
       end
-      shift_after_tool_rewrite(buf, last_tool.start_line - 1 + prev_n, last_tool.start_line - 1, new_n, delta)
+      shift_after_tool_rewrite(buf, S(buf).last_tool.start_line - 1 + prev_n, S(buf).last_tool.start_line - 1, new_n, delta)
       prune_tool_boxes(buf)
       schedule_follow(buf)
       return
@@ -1795,7 +1822,7 @@ local function upsert_tool_end(buf, name, args, ok, err, meta)
     shift_after_tool_rewrite(buf, old_end0, start0, new_n, delta)
     -- Keep / refresh the box covering this range
     note_tool_lines(buf, start_line, start_line + new_n - 1)
-    last_tool = {
+    S(buf).last_tool = {
       key = key,
       ok = ok,
       count = 1,
@@ -1804,10 +1831,10 @@ local function upsert_tool_end(buf, name, args, ok, err, meta)
       full = full,
       expanded = want_expanded,
     }
-    attach_tool_payload(buf, full, want_expanded, has_err)
-    apply_edit_chrome(buf, edit_rel, name, args, ok)
+    attach_tool_payload(buf, full, want_expanded, has_err, result)
+    apply_edit_chrome(buf, edit_rel, name, args, ok, nil, meta.dur)
     if not edit_rel then
-      apply_tool_chrome(buf, name, args, ok)
+      apply_tool_chrome(buf, name, args, ok, nil, meta.dur)
     end
     if has_err then
       mark_error_lines(buf, start_line, new_n)
@@ -1819,7 +1846,7 @@ local function upsert_tool_end(buf, name, args, ok, err, meta)
   -- No live placeholder (missed start): append final display.
   local display = collapse_tool_lines(full, want_expanded, has_err)
   local first = append_tool_lines(buf, display)
-  last_tool = {
+  S(buf).last_tool = {
     key = key,
     ok = ok,
     count = 1,
@@ -1828,10 +1855,10 @@ local function upsert_tool_end(buf, name, args, ok, err, meta)
     full = full,
     expanded = want_expanded,
   }
-  attach_tool_payload(buf, full, want_expanded, has_err)
-  apply_edit_chrome(buf, edit_rel, name, args, ok)
+  attach_tool_payload(buf, full, want_expanded, has_err, result)
+  apply_edit_chrome(buf, edit_rel, name, args, ok, nil, meta.dur)
   if not edit_rel then
-    apply_tool_chrome(buf, name, args, ok)
+    apply_tool_chrome(buf, name, args, ok, nil, meta.dur)
   end
   if has_err then
     mark_error_lines(buf, first, #display)
@@ -1940,26 +1967,26 @@ local function apply_box_expand(buf, target, expanded)
         b.end0 = b.end0 + delta
       end
     end
-    if think_box and think_box.buf == buf and think_box.box and think_box.box ~= target and think_box.box.start0 >= old_end then
-      think_box.box.start0 = think_box.box.start0 + delta
-      think_box.box.end0 = think_box.box.end0 + delta
+    if S(buf).think_box and S(buf).think_box.buf == buf and S(buf).think_box.box and S(buf).think_box.box ~= target and S(buf).think_box.box.start0 >= old_end then
+      S(buf).think_box.box.start0 = S(buf).think_box.box.start0 + delta
+      S(buf).think_box.box.end0 = S(buf).think_box.box.end0 + delta
     end
-    if asst_box and asst_box.buf == buf and asst_box.box.start0 >= old_end then
-      asst_box.box.start0 = asst_box.box.start0 + delta
-      asst_box.box.end0 = asst_box.box.end0 + delta
+    if S(buf).asst_box and S(buf).asst_box.buf == buf and S(buf).asst_box.box.start0 >= old_end then
+      S(buf).asst_box.box.start0 = S(buf).asst_box.box.start0 + delta
+      S(buf).asst_box.box.end0 = S(buf).asst_box.box.end0 + delta
     end
-    if tool_box and tool_box.buf == buf and tool_box.box and tool_box.box ~= target and tool_box.box.start0 >= old_end then
-      tool_box.box.start0 = tool_box.box.start0 + delta
-      tool_box.box.end0 = tool_box.box.end0 + delta
+    if S(buf).tool_box and S(buf).tool_box.buf == buf and S(buf).tool_box.box and S(buf).tool_box.box ~= target and S(buf).tool_box.box.start0 >= old_end then
+      S(buf).tool_box.box.start0 = S(buf).tool_box.box.start0 + delta
+      S(buf).tool_box.box.end0 = S(buf).tool_box.box.end0 + delta
     end
-    if last_tool and last_tool.start_line then
-      local last_start0 = last_tool.start_line - 1
+    if S(buf).last_tool and S(buf).last_tool.start_line then
+      local last_start0 = S(buf).last_tool.start_line - 1
       if last_start0 == target.start0 then
-        last_tool.n = new_n
-        last_tool.expanded = expanded
-        last_tool.full = full
+        S(buf).last_tool.n = new_n
+        S(buf).last_tool.expanded = expanded
+        S(buf).last_tool.full = full
       elseif last_start0 >= old_end then
-        last_tool.start_line = last_tool.start_line + delta
+        S(buf).last_tool.start_line = S(buf).last_tool.start_line + delta
       end
     end
   end
@@ -2016,8 +2043,9 @@ function M.toggle_tool_at_cursor(buf, win)
   return apply_box_expand(buf, target, want)
 end
 
---- Toggle fold for all toolcall (`ftc`/`ftt`) or thinking (`ftk`) boxes in a buffer.
---- If any of that kind is expanded → fold all; otherwise expand all.
+--- Toggle fold for all toolcall or thinking boxes in a buffer
+--- (<localleader>tc / <localleader>tk). If any of that kind is expanded → fold all;
+--- otherwise expand all.
 ---@param kind "tool"|"thinking"
 function M.toggle_fold_kind(buf, kind)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
@@ -2027,7 +2055,7 @@ function M.toggle_fold_kind(buf, kind)
   for _, b in ipairs(bubbles[buf] or {}) do
     if kind == "tool" then
       if not b.tool_full and b.style and b.style.bar_hl == "PiToolBar" and b.end0 > b.start0 + 1 then
-        -- Repair: live paint lost tool_full (common when multi-slot stole tool_box)
+        -- Repair: live paint lost tool_full (common when multi-slot stole S(buf).tool_box)
         b.tool_full = vim.api.nvim_buf_get_lines(buf, b.start0, b.end0, false)
         b.tool_expanded = true
       end
@@ -2047,7 +2075,7 @@ function M.toggle_fold_kind(buf, kind)
   end
   if #boxes == 0 then
     local what = kind == "tool" and "toolcall" or "thinking"
-    vim.notify("pi: no foldable " .. what .. " boxes (try ftc/ftt or ftk in the chat pane)", vim.log.levels.INFO)
+    vim.notify("pi: no foldable " .. what .. " boxes (try <localleader>tc / <localleader>tk in the chat pane)", vim.log.levels.INFO)
     return false
   end
   local any_expanded = false
@@ -2082,38 +2110,38 @@ end
 --- Answers get a full box (not bare text) so their body aligns with toolcall
 --- rows; the turn label is assigned at open time, then renumbered on history prepend.
 local function ensure_assistant_header(buf)
-  if streaming_thinking then
-    streaming_thinking = false
-    in_thinking_body = false
+  if S(buf).thinking then
+    S(buf).thinking = false
+    S(buf).in_thinking_body = false
   end
-  close_thinking_box()
-  close_tool_batch()
-  if streaming_assistant then
+  close_thinking_box(buf)
+  close_tool_batch(buf)
+  if S(buf).assistant then
     return
   end
-  streaming_assistant = true
-  last_tool = nil
-  in_you_body = false
-  in_thinking_body = false
+  S(buf).assistant = true
+  S(buf).last_tool = nil
+  S(buf).in_you_body = false
+  S(buf).in_thinking_body = false
   -- blank separator outside the bubble; box chrome owns the inset
   M.append(buf, "")
-  asst_box = { buf = buf, box = open_box(buf, make_assistant_style(buf)) }
+  S(buf).asst_box = { buf = buf, box = open_box(buf, make_assistant_style(buf)) }
 end
 
 --- Open the gray dashed thinking box on the first thinking delta of a turn.
 local function ensure_thinking_header(buf)
-  if streaming_thinking then
+  if S(buf).thinking then
     return
   end
-  streaming_thinking = true
-  streaming_assistant = false
-  last_tool = nil
-  in_you_body = false
-  in_thinking_body = true
-  close_tool_batch()
-  close_assistant_box()
+  S(buf).thinking = true
+  S(buf).assistant = false
+  S(buf).last_tool = nil
+  S(buf).in_you_body = false
+  S(buf).in_thinking_body = true
+  close_tool_batch(buf)
+  close_assistant_box(buf)
   M.append(buf, "")
-  think_box = { buf = buf, box = open_box(buf, STYLES.thinking) }
+  S(buf).think_box = { buf = buf, box = open_box(buf, STYLES.thinking) }
 end
 
 local function is_structural_line(s)
@@ -2131,7 +2159,7 @@ local function append_assistant_line(buf, text)
   if is_md_table_row(text) then
     M.append(buf, text)
     with_write(buf, function()
-      realign_md_table_at(buf, content_end0(buf), "")
+      realign_md_table_at(buf, content_end0(buf), "", content_wrap_width(buf, STYLES.assistant))
     end)
     return
   end
@@ -2142,7 +2170,7 @@ end
 ---
 --- Deltas arrive as arbitrary chunks: a chunk may continue the last buffer line
 --- (merge), start a new one, or contain its own "\n"s. The chunked parse keeps
---- a trailing "\n" as a beginning-of-line flag (`stream_at_bol`) instead of
+--- a trailing "\n" as a beginning-of-line flag (`S(buf).at_bol`) instead of
 --- vim.split's phantom final "" row, which used to insert blank lines between
 --- markdown table rows. Markdown tables are never hard-wrapped (that breaks
 --- column alignment) — they are realigned instead (realign_md_table_at).
@@ -2150,8 +2178,8 @@ local function append_text_delta(buf, delta)
   delta = tostring(delta):gsub("\r\n", "\n"):gsub("\r", "\n")
   local start0 = content_end0(buf)
   local extended_last = false
-  local is_think = streaming_thinking
-  local is_asst = streaming_assistant and not is_think
+  local is_think = S(buf).thinking
+  local is_asst = S(buf).assistant and not is_think
   local pad = ""
   local wrap_w
   if is_think then
@@ -2183,7 +2211,8 @@ local function append_text_delta(buf, delta)
       local lines
       if text == "" then
         lines = { "" }
-      elseif is_asst and is_md_table_row(text) then
+      elseif is_asst and (is_md_table_row(text) or vim.trim(text):find("|", 1, true)) then
+        -- 完整行或含管道碎片都不折行：留给 realign 归并对齐
         lines = { text }
       elseif wrap_w then
         lines = wrap_line(text, wrap_w, pad)
@@ -2197,7 +2226,7 @@ local function append_text_delta(buf, delta)
     -- diff 行）刚画完时，流式 box 句柄已被关掉或其范围落在工具行之前 ——
     -- 此时并入会把回答文字粘到上一行的工具输出上（用户可见的“重叠”）。
     local function mergeable_last_line(cl)
-      local entry = is_think and think_box or asst_box
+      local entry = is_think and S(buf).think_box or S(buf).asst_box
       if not entry or entry.buf ~= buf or not entry.box then
         return false
       end
@@ -2212,8 +2241,8 @@ local function append_text_delta(buf, delta)
       local merged = last .. text
       local body = merged
       local new_lines
-      if is_asst and is_md_table_row(body) then
-        new_lines = { body:gsub("^%s+", "") }
+      if is_asst and (is_md_table_row(body) or vim.trim(body):find("|", 1, true)) then
+        new_lines = { (body:gsub("^%s+", "")) }
       elseif wrap_w and vim.fn.strdisplaywidth(merged) > wrap_w then
         new_lines = wrap_line(merged, wrap_w, pad)
       else
@@ -2233,28 +2262,28 @@ local function append_text_delta(buf, delta)
       local cl = last_content_line(buf)
       local last = vim.api.nvim_buf_get_lines(buf, cl - 1, cl, false)[1] or ""
       if c.text ~= "" then
-        if stream_at_bol or is_structural_line(last) or last == "" or not mergeable_last_line(cl) then
+        if S(buf).at_bol or is_structural_line(last) or last == "" or not mergeable_last_line(cl) then
           -- non-table text after a table: realign the table above first
-          if is_asst and stream_at_bol and not is_md_table_row(c.text) then
-            realign_md_table_at(buf, content_end0(buf), pad)
+          if is_asst and S(buf).at_bol and not is_md_table_row(c.text) then
+            realign_md_table_at(buf, content_end0(buf), pad, wrap_w)
           end
           write_new(c.text)
         else
           write_merge(c.text)
         end
-        stream_at_bol = false
-      elseif c.nl and stream_at_bol then
+        S(buf).at_bol = false
+      elseif c.nl and S(buf).at_bol then
         -- second newline in a row → blank paragraph; table ended
         if is_asst then
-          realign_md_table_at(buf, content_end0(buf), pad)
+          realign_md_table_at(buf, content_end0(buf), pad, wrap_w)
         end
         write_new("")
       end
       if c.nl then
-        stream_at_bol = true
+        S(buf).at_bol = true
         -- Row finished: safe to realign (next chars start a new line).
         if is_asst then
-          realign_md_table_at(buf, content_end0(buf), pad)
+          realign_md_table_at(buf, content_end0(buf), pad, wrap_w)
         end
       end
     end
@@ -2265,9 +2294,9 @@ local function append_text_delta(buf, delta)
     from = 0
   end
   decorate_range(buf, from, end0 - from)
-  last_tool = nil
-  if is_asst and asst_box and asst_box.buf == buf then
-    grow_box(asst_box.box)
+  S(buf).last_tool = nil
+  if is_asst and S(buf).asst_box and S(buf).asst_box.buf == buf then
+    grow_box(S(buf).asst_box.box)
   end
   schedule_follow(buf)
 end
@@ -2287,60 +2316,100 @@ function M.on_event(buf, ev)
     local args = ev.args or ev.input or ev.toolArguments
     -- Snapshot immediately — before paint — so bash redirects are captured
     -- as early as the start event allows.
-    pending[id] = {
+    S(buf).pending[id] = {
       name = name,
       args = args,
+      t0 = vim.uv.now(),
       snapshots = Wpaths.snapshot_writes(name, args),
     }
     if name then
       paint_tool_start(buf, id, name, args)
       -- 工具块画完后 buffer 以工具内容收尾；后续文本必须新起一行，
       -- 绝不能并入（否则回答文字粘到工具输出上）。
-      stream_at_bol = true
+      S(buf).at_bol = true
     end
     return
   end
 
   if ev.type == "tool_execution_end" then
     local id = ev.toolCallId or ev.id
-    local meta = (id and pending[id]) or {}
+    local meta = (id and S(buf).pending[id]) or {}
+    if meta.t0 then
+      meta.dur = (vim.uv.now() - meta.t0) / 1000
+    end
     if id then
-      pending[id] = nil
+      S(buf).pending[id] = nil
     end
     -- Fall back to end-event args when start was missed (common in multi-slot /
-    -- late subscribe); otherwise only "⚙ name ✓" is painted and ftt can't fold.
+    -- late subscribe); otherwise only "⚙ name ✓" is painted and fold can't work.
     local name = meta.name or ev.toolName
     local args = meta.args or ev.args or ev.input or ev.toolArguments
     local err = ev.isError and result_text(ev.result) or nil
-    upsert_tool_end(buf, name, args, not ev.isError, err, meta)
+    upsert_tool_end(buf, name, args, not ev.isError, err, meta, result_text(ev.result))
     -- 工具块（含错误行 / diff 行）以 buffer 内容收尾 —— 后续文本新起一行。
-    stream_at_bol = true
+    S(buf).at_bol = true
+    -- bash 写盘 → 广播 User PiBashWrite（data=写盘路径列表；disk-changed.nvim
+    -- 等独立插件监听标注 ⟳ CHANGED。无监听者时静默退化，pi.nvim 无依赖）
+    if meta.snapshots and #meta.snapshots > 0 then
+      local paths = {}
+      for _, s in ipairs(meta.snapshots) do
+        if s and s.path then
+          paths[#paths + 1] = s.path
+        end
+      end
+      if #paths > 0 then
+        pcall(vim.api.nvim_exec_autocmds, "User", {
+          pattern = "PiBashWrite",
+          data = paths,
+        })
+      end
+    end
+    return
+  end
+
+  -- Steer / follow-up: pi emits turn_start for the new turn after the
+  -- interrupt (agent-loop emits it after every completed turn, too). The
+  -- user bubble was already painted at submit time (append_user) — this is
+  -- where stale stream state from the interrupted message must die so the
+  -- first delta of the new turn opens a fresh box. No separator append:
+  -- agent_start already emitted one for the session's first turn_start.
+  if ev.type == "turn_start" then
+    S(buf).assistant = false
+    S(buf).thinking = false
+    S(buf).at_bol = true
+    S(buf).in_thinking_body = false
+    S(buf).in_you_body = false
+    close_tool_batch(buf)
+    close_thinking_box(buf)
+    close_assistant_box(buf)
     return
   end
 
   if ev.type == "agent_start" then
-    streaming_assistant = false
-    streaming_thinking = false
-    stream_at_bol = false
-    in_thinking_body = false
-    in_you_body = false
-    close_tool_batch()
-    close_thinking_box()
-    close_assistant_box()
-    pending = {}
+    S(buf).assistant = false
+    S(buf).thinking = false
+    S(buf).at_bol = false
+    S(buf).in_thinking_body = false
+    S(buf).in_you_body = false
+    close_tool_batch(buf)
+    close_thinking_box(buf)
+    close_assistant_box(buf)
+    S(buf).pending = {}
     stick_bottom = true
+    -- Pause markdown preview while streaming; agent_end re-enables it.
+    chat_preview(buf, false)
     M.append(buf, "")
     return
   end
 
   if ev.type == "agent_end" then
-    streaming_assistant = false
-    streaming_thinking = false
-    in_thinking_body = false
-    close_tool_batch()
-    close_thinking_box()
-    close_assistant_box()
-    last_tool = nil
+    S(buf).assistant = false
+    S(buf).thinking = false
+    S(buf).in_thinking_body = false
+    close_tool_batch(buf)
+    close_thinking_box(buf)
+    close_assistant_box(buf)
+    S(buf).last_tool = nil
     -- Surface API / model failures (e.g. 401) that produced no text_delta
     local msgs = ev.messages
     if type(msgs) == "table" then
@@ -2350,8 +2419,8 @@ function M.on_event(buf, ev)
         if type(m) == "table" and m.role == "assistant" then
           if m.stopReason == "error" or (m.errorMessage and m.errorMessage ~= "") then
             local err = m.errorMessage or "assistant stopped with error"
-            in_you_body = false
-            in_thinking_body = false
+            S(buf).in_you_body = false
+            S(buf).in_thinking_body = false
             M.append(buf, "")
             local start0 = content_end0(buf)
             M.append(buf, tostring(err))
@@ -2377,6 +2446,8 @@ function M.on_event(buf, ev)
     auto_collapse_tools(buf)
     M.note_pending_review(buf)
     schedule_follow(buf)
+    -- Turn finished: render the answer as markdown preview.
+    chat_preview(buf, true)
     return
   end
 
@@ -2392,26 +2463,26 @@ function M.on_event(buf, ev)
       end
       if a.delta and a.delta ~= "" then
         append_text_delta(buf, a.delta)
-        if think_box and think_box.buf == buf then
-          grow_box(think_box.box)
+        if S(buf).think_box and S(buf).think_box.buf == buf then
+          grow_box(S(buf).think_box.box)
         end
       end
     elseif a.type == "thinking_end" then
-      streaming_thinking = false
-      in_thinking_body = false
-      if think_box and think_box.buf == buf and think_box.box then
-        grow_box(think_box.box)
-        attach_thinking_fold(buf, think_box.box)
+      S(buf).thinking = false
+      S(buf).in_thinking_body = false
+      if S(buf).think_box and S(buf).think_box.buf == buf and S(buf).think_box.box then
+        grow_box(S(buf).think_box.box)
+        attach_thinking_fold(buf, S(buf).think_box.box)
         -- Keep expanded through the turn; auto_collapse_tools folds on agent_end
         -- (folding here yanked topline by ~height of the thinking body).
       end
-      close_thinking_box()
+      close_thinking_box(buf)
       schedule_follow(buf)
     elseif a.type == "error" then
       local err = a.errorMessage or a.message or a.error or "assistant error"
-      in_you_body = false
-      in_thinking_body = false
-      close_assistant_box()
+      S(buf).in_you_body = false
+      S(buf).in_thinking_body = false
+      close_assistant_box(buf)
       M.append(buf, "")
       local start0 = content_end0(buf)
       M.append(buf, tostring(err))
@@ -2421,16 +2492,16 @@ function M.on_event(buf, ev)
         hl_group = "PiError",
         hl_eol = true,
       })
-      streaming_assistant = false
-      streaming_thinking = false
+      S(buf).assistant = false
+      S(buf).thinking = false
       vim.schedule(function()
         vim.notify("pi: " .. tostring(err):sub(1, 200), vim.log.levels.ERROR)
       end)
     elseif a.type == "text_end" or a.type == "done" then
-      streaming_assistant = false
-      streaming_thinking = false
-      in_thinking_body = false
-      close_assistant_box()
+      S(buf).assistant = false
+      S(buf).thinking = false
+      S(buf).in_thinking_body = false
+      close_assistant_box(buf)
       schedule_follow(buf)
     end
   end
@@ -2438,14 +2509,46 @@ end
 
 function M._pending_count()
   local n = 0
-  for _ in pairs(pending) do
+  for _ in pairs(S(buf).pending) do
     n = n + 1
   end
   return n
 end
 
 function M._last_tool()
-  return last_tool
+  return S(buf).last_tool
+end
+
+--- Tool payload at a buffer row (0-based): the full un-collapsed body lines
+--- of the tool box covering that row, or nil. Powers <C-r> tool float.
+function M.tool_full_at(buf, row0)
+  for _, b in ipairs(bubbles[buf] or {}) do
+    if b.style and b.style.bar_hl == "PiToolBar" and b.start0 <= row0 and row0 < b.end0 then
+      return b.tool_full
+    end
+  end
+  return nil
+end
+
+--- Thinking payload at a buffer row (0-based): full un-collapsed thinking
+--- lines of the thinking box covering that row, or nil. Powers <C-r> float.
+function M.think_full_at(buf, row0)
+  for _, b in ipairs(bubbles[buf] or {}) do
+    if b.style and b.style.bar_hl == "PiThinkBar" and b.start0 <= row0 and row0 < b.end0 then
+      return b.fold_full
+    end
+  end
+  return nil
+end
+
+--- Tool stdout/stderr result at a buffer row (0-based), or nil.
+function M.tool_result_at(buf, row0)
+  for _, b in ipairs(bubbles[buf] or {}) do
+    if b.style and b.style.bar_hl == "PiToolBar" and b.start0 <= row0 and row0 < b.end0 then
+      return b.tool_result
+    end
+  end
+  return nil
 end
 
 --- Extract display text from a message content field
@@ -2516,7 +2619,11 @@ function M.message_parts(content)
       elseif show_think and part.type == "thinking" and part.thinking and part.thinking ~= "" then
         table.insert(thinks, part.thinking)
       elseif part.type == "toolCall" then
-        tool_calls[#tool_calls + 1] = { name = part.name, args = part.arguments or part.args }
+        tool_calls[#tool_calls + 1] = {
+          id = part.callId or part.id or part.toolCallId,
+          name = part.name,
+          args = part.arguments or part.args,
+        }
       end
     end
   end
@@ -2552,6 +2659,25 @@ function M.normalize_messages(data)
       end
       if role == "user" or role == "assistant" then
         table.insert(out, { role = role, content = content })
+      elseif role == "toolResult" then
+        -- 历史工具输出: 不单独渲染, 但要传给 tool box 的 <C-r> payload。
+        local txt = ""
+        if type(content) == "string" then
+          txt = content
+        elseif type(content) == "table" then
+          for _, p in ipairs(content) do
+            if type(p) == "string" then
+              txt = txt == "" and p or (txt .. "\n" .. p)
+            elseif type(p) == "table" and p.type == "text" and p.text then
+              txt = txt == "" and p.text or (txt .. "\n" .. p.text)
+            end
+          end
+        end
+        table.insert(out, {
+          role = "toolResult",
+          toolCallId = msg.toolCallId or msg.tool_call_id or msg.callId,
+          text = txt,
+        })
       end
     end
   end
@@ -2561,6 +2687,29 @@ end
 --- Rebuild chat buffer from historical messages (skip toolResult spam)
 local function paint_messages(buf, messages)
   local count = 0
+  -- 预扫 toolResult: toolCallId → 输出文本, 重放时挂回对应 tool box(<C-r> 浮窗用)
+  local results = {}
+  for _, msg in ipairs(messages or {}) do
+    if type(msg) == "table" and msg.role == "toolResult" then
+      local id = msg.toolCallId or msg.tool_call_id or msg.callId
+      local txt = type(msg.text) == "string" and msg.text
+        or (type(msg.content) == "string" and msg.content or nil)
+      if id and txt == nil and type(msg.content) == "table" then
+        local parts = {}
+        for _, p in ipairs(msg.content) do
+          if type(p) == "string" then
+            parts[#parts + 1] = p
+          elseif type(p) == "table" and p.type == "text" and p.text then
+            parts[#parts + 1] = p.text
+          end
+        end
+        txt = table.concat(parts, "\n")
+      end
+      if id and txt and txt ~= "" then
+        results[id] = txt
+      end
+    end
+  end
   for _, msg in ipairs(messages or {}) do
     local parts = M.message_parts(msg.content)
     local has = (parts.text and parts.text:match("%S"))
@@ -2574,8 +2723,8 @@ local function paint_messages(buf, messages)
           M.append_thinking(buf, parts.thinking)
         end
         if parts.text and parts.text:match("%S") then
-          in_you_body = false
-          in_thinking_body = false
+          S(buf).in_you_body = false
+          S(buf).in_thinking_body = false
           M.append(buf, "")
           local start0 = content_end0(buf)
           for line in (parts.text .. "\n"):gmatch("(.-)\n") do
@@ -2589,7 +2738,7 @@ local function paint_messages(buf, messages)
             local expanded = not auto_fold_enabled()
             local display = collapse_tool_lines(full, expanded, false)
             append_tool_lines(buf, display)
-            attach_tool_payload(buf, full, expanded, false)
+            attach_tool_payload(buf, full, expanded, false, results[call.id])
           end
         elseif parts.tools and parts.tools > 0 then
           append_tool_lines(buf, { string.format("⚙ %d tool call(s)", parts.tools) })
@@ -2615,17 +2764,17 @@ local function shift_bubbles(buf, at, delta)
       b.end0 = b.end0 + delta
     end
   end
-  if tool_box and tool_box.buf == buf and tool_box.box.start0 >= at then
-    tool_box.box.start0 = tool_box.box.start0 + delta
-    tool_box.box.end0 = tool_box.box.end0 + delta
+  if S(buf).tool_box and S(buf).tool_box.buf == buf and S(buf).tool_box.box.start0 >= at then
+    S(buf).tool_box.box.start0 = S(buf).tool_box.box.start0 + delta
+    S(buf).tool_box.box.end0 = S(buf).tool_box.box.end0 + delta
   end
-  if think_box and think_box.buf == buf and think_box.box.start0 >= at then
-    think_box.box.start0 = think_box.box.start0 + delta
-    think_box.box.end0 = think_box.box.end0 + delta
+  if S(buf).think_box and S(buf).think_box.buf == buf and S(buf).think_box.box.start0 >= at then
+    S(buf).think_box.box.start0 = S(buf).think_box.box.start0 + delta
+    S(buf).think_box.box.end0 = S(buf).think_box.box.end0 + delta
   end
-  if asst_box and asst_box.buf == buf and asst_box.box.start0 >= at then
-    asst_box.box.start0 = asst_box.box.start0 + delta
-    asst_box.box.end0 = asst_box.box.end0 + delta
+  if S(buf).asst_box and S(buf).asst_box.buf == buf and S(buf).asst_box.box.start0 >= at then
+    S(buf).asst_box.box.start0 = S(buf).asst_box.box.start0 + delta
+    S(buf).asst_box.box.end0 = S(buf).asst_box.box.end0 + delta
   end
 end
 
@@ -2655,21 +2804,13 @@ function M.load_older(buf, win)
     return false
   end
   -- paint into a scratch buffer so the live transcript state (streaming boxes,
-  -- pending tools, collapse chain) is untouched; the boxes are re-homed below
-  local saved = {
-    pending = pending,
-    last_tool = last_tool,
-    streaming_assistant = streaming_assistant,
-    streaming_thinking = streaming_thinking,
-    follow_scheduled = follow_scheduled,
-    stick_bottom = stick_bottom,
-    suppress_until = suppress_until,
-    in_you_body = in_you_body,
-    in_thinking_body = in_thinking_body,
-    tool_box = tool_box,
-    think_box = think_box,
-    asst_box = asst_box,
-  }
+  -- S(buf).pending tools, collapse chain) is untouched; the boxes are re-homed below
+  local saved_follow_scheduled = follow_scheduled
+  local saved_stick_bottom = stick_bottom
+  local saved_suppress_until = suppress_until
+  -- Snapshot this buffer's per-buf streaming state; tmp paints with its own.
+  local saved_streams = streams[buf]
+  streams[buf] = nil
   local tmp = vim.api.nvim_create_buf(false, true)
   suspend_follow = true
   local painted_ok, painted_err = pcall(function()
@@ -2677,18 +2818,11 @@ function M.load_older(buf, win)
     M.reset(tmp)
     paint_messages(tmp, msgs)
   end)
-  pending = saved.pending
-  last_tool = saved.last_tool
-  streaming_assistant = saved.streaming_assistant
-  streaming_thinking = saved.streaming_thinking
-  follow_scheduled = saved.follow_scheduled
-  stick_bottom = saved.stick_bottom
-  suppress_until = saved.suppress_until
-  in_you_body = saved.in_you_body
-  in_thinking_body = saved.in_thinking_body
-  tool_box = saved.tool_box
-  think_box = saved.think_box
-  asst_box = saved.asst_box
+  streams[buf] = saved_streams
+  streams[tmp] = nil
+  follow_scheduled = saved_follow_scheduled
+  stick_bottom = saved_stick_bottom
+  suppress_until = saved_suppress_until
   suspend_follow = false
   if not painted_ok then
     history_loading = false
@@ -2818,7 +2952,10 @@ end
 
 local REVIEW_HINT_RE = "^◎ %d+ files? ·"
 
---- After agent_end: remind if host-tool edits can be previewed; optional silent write.
+--- After agent_end: remind if host-tool edits can be previewed.
+--- No silent disk writes by default: agent edits stay in the buffer until you
+--- accept (a = write) or reject (r = revert). write_on_agent_end opts back
+--- into the old auto-write, with a user-typed guard inside write_pending.
 --- Hint lives on the last content line (before BOTTOM_PAD blanks), not buf[-2].
 function M.note_pending_review(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
@@ -2828,7 +2965,7 @@ function M.note_pending_review(buf)
   pcall(function()
     n = #require("pi.session").touched()
   end)
-  if n > 0 then
+  if n > 0 and require("pi.config").opts.write_on_agent_end then
     pcall(function()
       require("pi.review").write_pending()
     end)

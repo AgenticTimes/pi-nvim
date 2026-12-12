@@ -152,7 +152,8 @@ local function paint_chat_winbar(text, busy)
   local value = ""
   if text ~= "" then
     local hl = busy and "PiBusy" or "PiReview"
-    value = "%#" .. hl .. "#" .. text .. "%*"
+    -- %= pushes the cue into the top-right corner of the chat window.
+    value = "%=%#" .. hl .. "#" .. text .. "%*"
   end
   local targets
   if busy then
@@ -227,8 +228,8 @@ local function refresh()
     paint_chat_winbar("", true)
     paint_overlay(text)
   else
-    -- idle: show pending Review in winbar; never keep the Working overlay
-    paint_chat_winbar(text, false)
+    -- idle: pending Review cue top-right in winbar; never keep the Working overlay
+    paint_chat_winbar(M.review_cue(), false)
     close_overlay()
   end
   pcall(function()
@@ -248,6 +249,22 @@ function M.text()
   end)
   if n > 0 then
     return string.format("Review · %d", n)
+  end
+  return ""
+end
+
+--- Right-aligned pending-review cue for the chat winbar: ◎ N 待审 · a/r.
+--- Different from M.text() (kept compact for lualine / vim.g.pi_busy).
+function M.review_cue()
+  if started_at then
+    return ""
+  end
+  local n = 0
+  pcall(function()
+    n = #require("pi.session").touched()
+  end)
+  if n > 0 then
+    return string.format("◎ %d 待审 · a/r", n)
   end
   return ""
 end
