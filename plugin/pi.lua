@@ -32,6 +32,10 @@ vim.api.nvim_create_user_command("PiNewSession", function()
   require("pi.runtime").new_session()
 end, { desc = "Start new pi session" })
 
+vim.api.nvim_create_user_command("PiBranch", function()
+  require("pi.runtime").branch_slot()
+end, { desc = "Fork current session into a side slot" })
+
 vim.api.nvim_create_user_command("PiDiff", function()
   require("pi.review").preview()
 end, { desc = "Preview latest pi edit (BEFORE/AFTER)" })

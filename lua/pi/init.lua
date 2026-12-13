@@ -28,6 +28,11 @@ function M.setup(opts)
       end
     end, { desc = "pi: new slot" })
   end
+  if keys.slot_branch and keys.slot_branch ~= "" then
+    vim.keymap.set("n", keys.slot_branch, function()
+      require("pi.runtime").branch_slot()
+    end, { desc = "pi: fork current session into a side slot" })
+  end
   if keys.slot_close then
     vim.keymap.set("n", keys.slot_close, function()
       require("pi.slots").close()

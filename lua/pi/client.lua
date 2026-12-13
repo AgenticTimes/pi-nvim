@@ -21,6 +21,7 @@ local function make_client()
     on_event_cb = nil,
     seq = 0,
     spawn_cwd = nil,
+    _stopping = false,
   }
 
   local function handle_line(line)
@@ -100,8 +101,10 @@ local function make_client()
       end,
       on_exit = function(_, code)
         C.job_id = nil
+        local intentional = C._stopping
+        C._stopping = false
         if opts.on_exit then
-          opts.on_exit(code)
+          opts.on_exit(code, intentional)
         end
       end,
     })
@@ -156,6 +159,7 @@ local function make_client()
 
   function C.stop()
     if C.job_id and C.job_id > 0 then
+      C._stopping = true
       pcall(vim.fn.jobstop, C.job_id)
     end
     C.job_id = nil

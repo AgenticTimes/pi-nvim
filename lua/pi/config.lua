@@ -40,6 +40,8 @@ M.opts = {
     prev_message = "[[",
     --- M2 multi-slot
     slot_new = "<leader>a+",
+    --- 侧链:从当前会话 fork 出一个独立 slot(btw 式,跑完切回主 slot)
+    slot_branch = "<leader>ab",
     slot_close = "<leader>a_",
     slot_cycle = "<leader>a>",
     slot_idle = "<leader>a.",
@@ -64,6 +66,10 @@ M.opts = {
   --- 设为 true 恢复旧行为(每次回合结束自动写盘,可能覆盖你未保存的编辑)。
   write_on_agent_end = false,
   rpc_timeout = 30,
+  --- 看门狗:turn 进行中若连续这么多秒收不到任何 RPC 事件(且没有正在运行的
+  --- 工具,如 bash 可能长时间静默),就判定 agent 已卡住,停止 Working 并提示。
+  --- 设为 0 关闭。RPC 进程意外退出时会另行自动清理,不依赖此值。
+  watchdog_seconds = 120,
   busy_submit = "steer", -- "steer" | "followUp" when agent is streaming
   --- stream thinking as gray text (no role labels; OpenCode-style)
   show_thinking = true,

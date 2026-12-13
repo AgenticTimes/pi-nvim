@@ -25,6 +25,12 @@ local abort_seq = 0
 local hard_kill_armed = false
 local ABORT_CHECK_ID = "abort-check"
 
+--- 看门狗:上次收到 RPC 事件的时间(ns) + 当前在跑的工具数。
+--- 用于识别"进程还活着但 turn 永远不结束"的卡死(例如缺失 agent_end)。
+local last_event_at = 0
+local pending_tools = 0
+local watchdog_timer ---@type uv.uv_timer_t|nil
+
 --- Active RPC client (primary slot when multi-slot; else singleton).
 function M.rpc_client()
   local ok, slots = pcall(require, "pi.slots")
@@ -61,6 +67,112 @@ local function force_stop_rpc(reason)
     require("pi.statusline").stop()
   end)
   vim.notify("pi: force-stopped RPC (" .. (reason or "interrupt") .. ")", vim.log.levels.WARN)
+end
+
+local function watchdog_close()
+  if not watchdog_timer then
+    return
+  end
+  if not watchdog_timer:is_closing() then
+    watchdog_timer:stop()
+    watchdog_timer:close()
+  end
+  watchdog_timer = nil
+end
+
+--- 无 RPC 事件超时 → 判定卡死:停 spinner、置 idle、提示(不自动杀进程)。
+local function watchdog_mark_stale(idle_sec)
+  watchdog_close()
+  pending_tools = 0
+  pcall(function()
+    require("pi.session").set_status("idle")
+  end)
+  pcall(function()
+    require("pi.statusline").stop()
+  end)
+  pcall(function()
+    require("pi.slots").sync_primary_status()
+  end)
+  vim.schedule(function()
+    vim.notify(
+      string.format("pi: %ds 无 agent 活动,判定已卡住(已停止 Working;:PiStop 可重启)", idle_sec),
+      vim.log.levels.WARN
+    )
+  end)
+end
+
+--- Arm/reset the inactivity watchdog. Call on turn start; every event refreshes
+--- last_event_at so a live stream never trips it.
+local function watchdog_arm()
+  last_event_at = vim.uv.hrtime()
+  local seconds = tonumber(require("pi.config").opts.watchdog_seconds) or 120
+  if seconds <= 0 then
+    watchdog_close()
+    return
+  end
+  if watchdog_timer then
+    return
+  end
+  watchdog_timer = vim.uv.new_timer()
+  watchdog_timer:start(5000, 5000, vim.schedule_wrap(function()
+    local status
+    pcall(function()
+      status = require("pi.session").get().status
+    end)
+    if status ~= "streaming" and status ~= "compacting" then
+      watchdog_close()
+      return
+    end
+    -- 工具在跑(bash 等可能长时间静默):不判卡死,避免误报。
+    if pending_tools > 0 then
+      return
+    end
+    local idle_ns = vim.uv.hrtime() - last_event_at
+    if idle_ns >= seconds * 1e9 then
+      watchdog_mark_stale(math.floor(idle_ns / 1e9))
+    end
+  end))
+end
+
+--- RPC 进程退出(正常或被杀)时的兜底清理,避免 Working 永远不停。
+---@param client table 退出的 client 实例
+---@param code integer|nil 退出码
+---@param intentional boolean|nil 是否为主动 stop()
+function M._on_client_exit(client, code, intentional)
+  local is_primary = false
+  pcall(function()
+    is_primary = (M.rpc_client() == client)
+  end)
+  if not is_primary then
+    if not intentional then
+      vim.schedule(function()
+        vim.notify("pi: slot agent exited (code " .. tostring(code) .. ")", vim.log.levels.WARN)
+      end)
+    end
+    return
+  end
+  watchdog_close()
+  pending_tools = 0
+  pcall(function()
+    local session = require("pi.session")
+    if session.get().status ~= "idle" then
+      session.set_status("idle")
+    end
+  end)
+  pcall(function()
+    require("pi.statusline").stop()
+  end)
+  pcall(function()
+    require("pi.slots").sync_primary_status()
+  end)
+  if not intentional then
+    vim.schedule(function()
+      vim.notify(
+        "pi: agent 进程已退出 (code " .. tostring(code) .. "),已停止 Working",
+        vim.log.levels.WARN
+      )
+    end)
+  end
 end
 
 local function apply_hydrate(data, opts)
@@ -154,6 +266,19 @@ local function persist_default_model(provider, id)
 end
 
 local function on_event(ev)
+  -- 看门狗:任何事件都刷新"最近活动",并跟踪在跑的工具数。
+  last_event_at = vim.uv.hrtime()
+  if ev.type == "tool_execution_start" then
+    pending_tools = pending_tools + 1
+  elseif ev.type == "tool_execution_end" then
+    pending_tools = math.max(0, pending_tools - 1)
+  elseif ev.type == "agent_start" or ev.type == "turn_start" then
+    watchdog_arm()
+  elseif ev.type == "agent_end" or ev.type == "agent_settled" then
+    pending_tools = 0
+    watchdog_close()
+  end
+
   -- Cover pi race: abort before Agent.activeRun exists returns success, then
   -- the turn still starts. Re-abort immediately if activity resumes in the
   -- guard window after interrupt. If tokens still stream, hard-kill the job.
@@ -512,6 +637,9 @@ function M.start_job(client, opts)
     cmd = cmd,
     cwd = cwd,
     on_event = opts.on_event,
+    on_exit = function(code, intentional)
+      M._on_client_exit(client, code, intentional)
+    end,
   })
   if opts.on_event then
     client.set_on_event(opts.on_event)
@@ -610,6 +738,91 @@ function M.reflow_buf(buf, opts)
   return render.reflow(buf, { win = opts.win, footer = footer, messages = messages })
 end
 
+--- Fork the current session into a new side slot at its current leaf ("btw"-style
+--- side chain). The main session file is never written: the side RPC opens it
+--- read-only, then `clone` branches it into a separate session file.
+--- 跑完用 <leader>a> 切回主 slot,或 <leader>a_ 关掉侧链。
+---@return table|nil slot
+function M.branch_slot()
+  local slots = require("pi.slots")
+  local session = require("pi.session")
+  local client = M.rpc_client()
+  if not client.is_running() then
+    M.ensure_started()
+    client = M.rpc_client()
+  end
+  if not client.is_running() then
+    vim.notify("pi: RPC 未就绪,无法开侧链", vim.log.levels.WARN)
+    return nil
+  end
+  if session.get().status ~= "idle" then
+    vim.notify("pi: 当前回合还在跑,等结束再开侧链", vim.log.levels.WARN)
+    return nil
+  end
+
+  -- Resolve the main session file (must be persisted).
+  local path
+  pcall(function()
+    path = session.get().session_file
+  end)
+  if type(path) ~= "string" or path == "" then
+    local resp = select(1, client.request({ type = "get_state", id = "branch-state" }, 4000))
+    if resp and resp.success and type(resp.data) == "table" then
+      path = resp.data.sessionFile or resp.data.session_file
+    end
+  end
+  if type(path) ~= "string" or path == "" or vim.fn.filereadable(path) ~= 1 then
+    vim.notify("pi: 当前会话还没落盘,先发一条消息再开侧链", vim.log.levels.WARN)
+    return nil
+  end
+
+  local slot, err = slots.create()
+  if not slot then
+    vim.notify("pi: 开侧链失败: " .. tostring(err), vim.log.levels.WARN)
+    return nil
+  end
+  local side = slot.client
+  local function fail(msg)
+    vim.notify("pi: 侧链 fork 失败: " .. tostring(msg), vim.log.levels.WARN)
+    pcall(function()
+      slots.close(slot.id)
+    end)
+    return nil
+  end
+
+  -- Open the main session on the side process (read-only), then fork at the
+  -- current leaf into a separate session file.
+  local r1 = select(1, side.request({ type = "switch_session", sessionPath = path, id = "side-switch" }, 10000))
+  if not r1 or not r1.success then
+    return fail((r1 and r1.error) or "switch_session timeout")
+  end
+  local r2 = select(1, side.request({ type = "clone", id = "side-clone" }, 10000))
+  if not r2 or not r2.success then
+    return fail((r2 and r2.error) or "clone timeout")
+  end
+
+  -- The side is now on a branched session file; find it so we can paint it.
+  local forked_path
+  local rs = select(1, side.request({ type = "get_state", id = "side-state" }, 4000))
+  if rs and rs.success and type(rs.data) == "table" then
+    forked_path = rs.data.sessionFile or rs.data.session_file
+  end
+
+  pcall(function()
+    slots.focus_by_id(slot.id)
+  end)
+  vim.schedule(function()
+    pcall(function()
+      M.reflow_buf(slot.chat_buf, { client = side, session_file = forked_path, footer = "· 侧链 fork" })
+    end)
+  end)
+  vim.notify(
+    "pi: 已从当前会话分叉出侧链 slot #" .. tostring(slot.id) .. "(<leader>a> 切回,<leader>a_ 关闭)",
+    vim.log.levels.INFO
+  )
+  return slot
+end
+
 local function schedule_resume(cwd)
   if resume_scheduled then
     return
@@ -666,6 +879,9 @@ function M.ensure_started(opts)
     cmd = cmd,
     cwd = cwd,
     on_event = on_event,
+    on_exit = function(code, intentional)
+      M._on_client_exit(client, code, intentional)
+    end,
   })
   client.set_on_event(on_event)
   vim.defer_fn(function()
