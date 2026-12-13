@@ -183,7 +183,7 @@ function M.on_event(ev)
   elseif ev.type == "agent_start" then
     state.status = "streaming"
     sync_busy()
-  elseif ev.type == "agent_end" then
+  elseif ev.type == "agent_end" or ev.type == "agent_settled" then
     state.running_tool = nil
     state.running_tools = 0
     if state.status ~= "compacting" then
