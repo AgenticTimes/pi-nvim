@@ -134,6 +134,101 @@ function M.extract_write_paths(name, args)
   return out
 end
 
+--- 写盘形态无法解析出具体路径时广播的哨兵:disk-changed 会对全部已载入
+--- buffer 做内容比对。
+M.SENTINEL = "__ALL_LOADED__"
+
+local GIT_MUTATING = {
+  checkout = true,
+  apply = true,
+  restore = true,
+  reset = true,
+  rm = true,
+  mv = true,
+  stash = true,
+  clean = true,
+  revert = true,
+  merge = true,
+  rebase = true,
+  pull = true,
+  switch = true,
+  ["cherry-pick"] = true,
+}
+
+--- git 子命令是否会改动工作区(跳过 -C/-c 等全局选项及其值)。
+local function git_writes(command)
+  local rest = command:match("%f[%w]git%s+(.+)$")
+  if not rest then
+    return false
+  end
+  local toks = {}
+  for t in rest:gmatch("%S+") do
+    toks[#toks + 1] = t
+  end
+  local i = 1
+  while toks[i] do
+    local t = toks[i]
+    if t == "-C" or t == "-c" then
+      i = i + 2 -- 选项 + 值
+    elseif t:sub(1, 1) == "-" then
+      i = i + 1
+    else
+      return GIT_MUTATING[t] == true
+    end
+  end
+  return false
+end
+
+--- 该 bash 命令是否"可能写盘, 但常规正则抠不出目标路径"。
+function M.suspects_write(command)
+  command = tostring(command or "")
+  if command == "" then
+    return false
+  end
+  -- heredoc 但不是 `cat > path <<`: 如 `python3 - <<EOF`(脚本内 open().write())
+  if command:find("<<", 1, true) and not command:match("cat%s+>>?%s*%S+%s*<<") then
+    return true
+  end
+  -- 语言层写文件
+  if command:find(".write(", 1, true) then
+    return true
+  end
+  if command:match("open%(%s*[^)]*,%s*['\"][wa]") then
+    return true
+  end
+  if
+    command:find("write_text", 1, true)
+    or command:find("writeFile", 1, true)
+    or command:find("appendFile", 1, true)
+    or command:find("fs%.write")
+  then
+    return true
+  end
+  -- 会改动工作区的 git 子命令
+  if git_writes(command) then
+    return true
+  end
+  -- 就地编辑 / 复制 / 截断
+  if
+    command:match("%f[%w]sed%s+[^|;]*%-i")
+    or command:match("%f[%w]perl%s+[^|;]*%-i")
+    or command:match("%f[%w]ruby%s+[^|;]*%-i")
+  then
+    return true
+  end
+  if
+    command:match("%f[%w]cp%s")
+    or command:match("%f[%w]mv%s")
+    or command:match("%f[%w]install%s")
+    or command:match("%f[%w]truncate%s")
+    or command:match("%f[%w]dd%s")
+    or command:match("%f[%w]rsync%s")
+  then
+    return true
+  end
+  return false
+end
+
 --- Snapshot disk contents before the tool runs.
 ---@return { path: string, rel: string, before: string[] }[]
 function M.snapshot_writes(name, args)
@@ -144,6 +239,21 @@ function M.snapshot_writes(name, args)
       rel = M.rel(abs) or abs,
       before = M.read_lines(abs),
     }
+  end
+  -- 写盘形态识别不了(heredoc 脚本内 write / git checkout / sed -i / cp …):
+  -- 广播哨兵, 让 disk-changed.nvim 对"全部已载入 buffer"做内容比对。
+  local n = tostring(name or ""):gsub("^nvim_", ""):lower()
+  if (n == "bash" or n == "shell" or n == "run") and M.suspects_write(args and args.command) then
+    local has = false
+    for _, s in ipairs(snaps) do
+      if s.path == M.SENTINEL then
+        has = true
+        break
+      end
+    end
+    if not has then
+      snaps[#snaps + 1] = { path = M.SENTINEL, rel = M.SENTINEL, before = {} }
+    end
   end
   return snaps
 end
