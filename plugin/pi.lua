@@ -73,8 +73,12 @@ vim.api.nvim_create_user_command("PiFullscreen", function()
 end, { desc = "Toggle pi fullscreen UI" })
 
 vim.api.nvim_create_user_command("PiSessions", function()
+  require("pi.sessions").browse()
+end, { desc = "Browse pi sessions for this cwd (<CR> open, r rename)" })
+
+vim.api.nvim_create_user_command("PiSessionsPick", function()
   require("pi.sessions").pick()
-end, { desc = "Pick a pi session for this cwd" })
+end, { desc = "Pick a pi session via vim.ui.select (open only)" })
 
 vim.api.nvim_create_user_command("PiRun", function(opts)
   local msg = opts.args
