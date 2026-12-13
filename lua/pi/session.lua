@@ -4,6 +4,8 @@ local state = {
   status = "idle", -- idle|streaming|compacting
   messages = {},
   touched = {}, ---@type table[]
+  running_tool = nil, ---@type string|nil 当前在跑的工具名(bash 等)
+  running_tools = 0, ---@type integer 在跑的工具数
   model = nil,
   thinking = nil,
   mode = "auto",
@@ -16,6 +18,8 @@ function M.reset()
   state.status = "idle"
   state.messages = {}
   state.touched = {}
+  state.running_tool = nil
+  state.running_tools = 0
   state.model = nil
   state.thinking = nil
   state.session_name = nil
@@ -168,10 +172,20 @@ function M.remove_touched(idx)
 end
 
 function M.on_event(ev)
-  if ev.type == "agent_start" then
+  if ev.type == "tool_execution_start" then
+    state.running_tools = (state.running_tools or 0) + 1
+    state.running_tool = ev.toolName or ev.name or state.running_tool
+  elseif ev.type == "tool_execution_end" then
+    state.running_tools = math.max(0, (state.running_tools or 0) - 1)
+    if state.running_tools == 0 then
+      state.running_tool = nil
+    end
+  elseif ev.type == "agent_start" then
     state.status = "streaming"
     sync_busy()
   elseif ev.type == "agent_end" then
+    state.running_tool = nil
+    state.running_tools = 0
     if state.status ~= "compacting" then
       state.status = "idle"
       sync_busy()

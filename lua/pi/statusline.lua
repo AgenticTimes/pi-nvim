@@ -241,6 +241,13 @@ end
 function M.text()
   if started_at then
     local sec = math.max(0, math.floor((vim.uv.hrtime() - started_at) / 1e9))
+    local tool
+    pcall(function()
+      tool = require("pi.session").get().running_tool
+    end)
+    if tool and tool ~= "" then
+      return string.format("%s %s · %s · %ds", FRAMES[frame], busy_label, tool, sec)
+    end
     return string.format("%s %s · %ds", FRAMES[frame], busy_label, sec)
   end
   local n = 0
